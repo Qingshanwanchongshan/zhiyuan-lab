@@ -38,7 +38,7 @@ Windows 默认工作区为 `%LOCALAPPDATA%\Zhiyuan\workspace.sqlite3`，可用 `
 .\.venv\Scripts\python -m zhiyuan_rag.optimizer.quant_bench --documents notice.md --questions questions.jsonl --q2 q2.gguf --q4 q4.gguf --q8 q8.gguf --output benchmark.json
 ```
 
-也可在桌面端的「量化评测」页点击「运行三档压测」，选取三个 GGUF 文件和题集，使用当前知识库运行并随时停止。默认用相同的前 30 题运行三个量化档位，在 Q4_K_M 上额外运行纯向量和混合检索消融。逐题结果可画柱状图或箱线图。首字延迟从请求开始到收到首段模型草稿。生成速率用草稿重新分词估计，峰值内存为进程 RSS 采样值。Recall@5 和引用准确率按给定证据短语计算。命令行可用 `--annotations` 提供幻觉率人工标注 JSONL，须逐条匹配档位、模式、题目 ID 和实际回答。用同一检索配置生成的正确样本 RRF P10 可以通过 `--confidence` 应用到问答。
+默认用相同的前 30 题运行三个量化档位，在 Q4_K_M 上额外运行纯向量和混合检索消融。首字延迟从请求开始到收到首段模型草稿。生成速率用草稿重新分词估计，峰值内存为进程 RSS 采样值。Recall@5 和引用准确率按给定证据短语计算。`--annotations` 接受逐条匹配档位、模式、题目 ID 和实际回答的人工标注 JSONL。用同一检索配置生成的正确样本 RRF P10 可以通过 `--confidence` 应用到问答。
 
 ### IVF 与全量扫描对照
 

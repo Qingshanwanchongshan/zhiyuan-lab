@@ -80,3 +80,19 @@ QLabel#welcomeTitle { font-size: 36px; }
 QWidget#composer { background: #ffffff; border: 1px solid #d3dfc9; border-radius: 16px; }
 QTextBrowser#answer { background: transparent; }
 QPushButton#primary:disabled { background: #dfe7d8; border-color: #dfe7d8; color: #8b9c83; }
+
+QFrame#campusCard { background: #ffffff; border: 1px solid #d9e2e4; border-radius: 10px; }
+QScrollArea#campusScroll { background: transparent; border: 0; }
+QWidget#campusFields { background: #ffffff; }
+QLabel#campusLabel { color: #425c63; font-weight: 600; }
+QLabel#campusStatus { color: #4c656c; padding: 6px 1px; }
+QLabel#campusReason {
+    background: #f0f6f5; color: #234a48; padding: 8px 10px; border-radius: 6px;
+}
+QListWidget#campusItems { outline: none; background: #fbfcfc; }
+QListWidget#campusItems::item { padding: 8px; border-bottom: 1px solid #edf1f1; }
+QListWidget#campusItems::item:hover:!selected { background: #f0f6f5; }
+QListWidget#campusItems::item:selected { background: #e1f0ed; color: #123e39; }
+QFrame#campusResultPanel { background: #eaf5f2; border: 1px solid #d7e9e4; border-radius: 8px; }
+QLabel#campusScore { font-size: 24px; font-weight: 700; color: #124d43; }
+QLabel#campusFormula { color: #37585a; }

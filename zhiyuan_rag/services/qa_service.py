@@ -6,7 +6,7 @@ import re
 from threading import Event
 from uuid import uuid4
 
-from ..core.context_builder import BudgetContextBuilder
+from ..core.context_builder import ANSWER_SYSTEM, BudgetContextBuilder
 from ..core.interfaces import Hit
 from ..core.query_router import RuleQueryRouter, weighted_rrf
 from ..core.reranker import MMRCrossReranker
@@ -402,7 +402,7 @@ class QuestionService:
         return ordered
 
     def events(self, request_id, query, cancelled=None, *, deep=False, direct=False, vector_only=False,
-               scope=None, history=(), refresh=True, verify=True, images=()):
+               scope=None, history=(), refresh=True, verify=True, images=(), system_prompt=ANSWER_SYSTEM):
         cancelled = cancelled or Event()
         if images:
             yield from self.visual_events(request_id, query, images, cancelled, scope=scope, history=history)
@@ -462,11 +462,11 @@ class QuestionService:
                 builder = BudgetContextBuilder(chunks, counter)
                 preferred_ids = {row.chunk_id for row in preferred}
                 focus = self.backend and len(preferred) == 1 and ROLE_QUESTION.search(query)
-                bundle = builder.build(hits[:1], self.budget, recent, question=query,
-                                       preferred=preferred_ids) if focus else None
+                context_options = {"question": query, "preferred": preferred_ids, "system_prompt": system_prompt}
+                bundle = builder.build(hits[:1], self.budget, recent, **context_options) if focus else None
                 if not bundle or not bundle.citations:
                     bundle = builder.build(hits[:max(1, int(self.setting("retrieval.top_k", 8)))],
-                                           self.budget, recent, question=query, preferred=preferred_ids)
+                                           self.budget, recent, **context_options)
                 messages = bundle.messages
                 evidence = {number: chunks[key].text for number, key in bundle.citations.items()}
                 sources = {number: self.source(chunks[key]) for number, key in bundle.citations.items()}

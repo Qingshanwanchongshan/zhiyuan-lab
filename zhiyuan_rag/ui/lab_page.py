@@ -10,8 +10,19 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
+from ..core.context_builder import ANSWER_SYSTEM
 from .doc_viewer import DocViewer
 from .workers import TaskRunner
+
+
+COMPARISON_SYSTEM = (
+    f"{ANSWER_SYSTEM}\n"
+    "编号资料是当前知识库本次检索到的原文，也是回答的唯一依据。"
+    "姓名、职责、数字和日期按原文写。同一个人或设备必须与所述工作在原文中明确对应，"
+    "表格问题只使用明确对应的行和列。优先摘录支持答案的关键原文。"
+    "禁止补充常识、猜测或其他同名对象的信息。只答有原文支持的部分。"
+    "如果所有片段都无法回答问题，只写：资料中没有找到足够的依据。"
+)
 
 
 class ComparePage(QWidget):
@@ -68,6 +79,7 @@ class ComparePage(QWidget):
             columns.addLayout(column, 1)
             self.results[key] = (label, answer)
         layout.addLayout(columns, 2)
+        layout.addWidget(QLabel("提供给知识库问答的原文"))
         self.references = QListWidget()
         self.references.setMaximumHeight(85)
         self.viewer = DocViewer()
@@ -104,7 +116,10 @@ class ComparePage(QWidget):
                     break
                 started = perf_counter()
                 first = None
-                for event in self.service.events(request_id, query, cancelled, direct=key == "direct"):
+                options = {"direct": True} if key == "direct" else {
+                    "verify": False, "system_prompt": COMPARISON_SYSTEM,
+                }
+                for event in self.service.events(request_id, query, cancelled, **options):
                     if event["type"] == "delta" and first is None and event["text"].strip():
                         first = perf_counter() - started
                     if event["type"] in {"done", "error"}:
@@ -118,17 +133,21 @@ class ComparePage(QWidget):
         label, answer = self.results[event["side"]]
         answer.setPlainText(event["text"])
         latency = event["first"]
-        status = {"ok": "完成", "no_evidence": "依据不足", "cancelled": "已取消"}.get(
+        status = {"ok": "完成", "unverified": "已生成", "no_answer": "未生成回答",
+                  "no_evidence": "依据不足", "cancelled": "已取消"}.get(
             event.get("status"), "失败",
         )
         label.setText(f"{status} · 首字 {latency:.2f} s" if latency is not None else status)
+        provided_sources = event.get("provided_sources", {})
         self.record[event["side"]] = {
             "status": event.get("status", "failed"), "answer": event["text"], "first_output_s": latency,
             "citations": {number: asdict(source) for number, source in event.get("citations", {}).items()},
         }
-        for number, source in event.get("citations", {}).items():
-            self.sources.append(source)
-            self.references.addItem(f"[{number}] {source.title}")
+        if event["side"] == "rag":
+            self.record["rag"]["provided_sources"] = {number: asdict(source) for number, source in provided_sources.items()}
+            for number, source in provided_sources.items():
+                self.sources.append(source)
+                self.references.addItem(f"[{number}] {source.title}")
 
     def on_idle(self):
         self.status.setText("对比任务已结束")

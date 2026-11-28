@@ -8,6 +8,15 @@ SYSTEM = (
     "每条事实后标注对应的 [编号]。资料没有提供的信息请明确说明。"
 )
 
+# Keep SYSTEM available for reproducing older training and evaluation runs.
+CITATION_FORMAT = (
+    "正文一行只写一条可由资料支持的事实。每行事实以实际存在的半角方括号编号结尾。"
+    "例如资料 [2] 明确写了预约时间时，写成：预约时间为周二上午。 [2]"
+    "逐条引用。即使连续几条来自同一份资料，也在每条末尾重复编号。"
+    "省略标题、引用汇总和无依据的推断。说明资料未提供的信息时，不给缺失说明编造引用。"
+)
+ANSWER_SYSTEM = f"{SYSTEM}\n{CITATION_FORMAT}"
+
 
 def choose_evidence(items, capacity):
     """items 为 (引用键, token 数, 价值)。容量过大时按价值密度回退。"""
@@ -34,8 +43,8 @@ class BudgetContextBuilder:
         self.chunks = chunks
         self.count_tokens = count_tokens
 
-    def build(self, hits, budget, history=None, *, question=None, preferred=()):
-        messages = [{"role": "system", "content": SYSTEM}, *(history or [])]
+    def build(self, hits, budget, history=None, *, question=None, preferred=(), system_prompt=ANSWER_SYSTEM):
+        messages = [{"role": "system", "content": system_prompt}, *(history or [])]
         prefix = f"问题：{question}\n\n资料：\n" if question is not None else ""
 
         def cost(messages):

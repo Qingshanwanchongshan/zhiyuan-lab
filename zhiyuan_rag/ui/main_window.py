@@ -8,8 +8,8 @@ import sys
 from PySide6.QtCore import QTimer, QUrl, Qt, QSize
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QPushButton, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..infra.resource import resource_path
@@ -17,7 +17,7 @@ from .chat_page import ChatPage
 from .diagnostics_dialog import DiagnosticsDialog, SettingsDialog
 from .lab_page import ComparePage
 from .kb_graph_page import GraphPage
-from .bench_view import BenchView
+from .campus_pages import AwardPage, ChecklistPage
 from .crawler_page import CrawlerPage
 from .admin_page import AdminPage
 from .navigation_icons import navigation_icon
@@ -64,9 +64,15 @@ class MainWindow(QMainWindow):
         self.graph = GraphPage(service)
         self.graph.refresh()
         self.pages.addTab(self.graph, "知识图谱")
-        self.bench = BenchView(service, self.busy)
-        self.tasks += (self.bench,)
-        self.pages.addTab(self.bench, "量化评测")
+        if service.workspace:
+            self.checklist = ChecklistPage(service, lambda: self.busy(self.checklist))
+            self.award = AwardPage(service, lambda: self.busy(self.award))
+            self.tasks += (self.checklist, self.award)
+            self.pages.addTab(self.checklist, "办事清单")
+            self.pages.addTab(self.award, "获奖加分")
+            self.pages.currentChanged.connect(self.refresh_campus_documents)
+            for page in (self.chat, self.crawler):
+                page.runner.idle.connect(lambda: self.refresh_campus_documents(self.pages.currentIndex()))
         from .visual_eval_page import VisualEvalPage
 
         self.visual_eval = VisualEvalPage(service, self.busy)
@@ -77,9 +83,12 @@ class MainWindow(QMainWindow):
             from .training_review import TrainingReviewPage
 
             self.training_review = TrainingReviewPage(project_root)
-            self.pages.addTab(self.training_review, "训练结果")
+            training_scroll = QScrollArea(widgetResizable=True)
+            training_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            training_scroll.setWidget(self.training_review)
+            self.pages.addTab(training_scroll, "训练结果")
             if os.environ.get("ZHIYUAN_SHOW_TRAINING_REVIEW") == "1":
-                self.pages.setCurrentWidget(self.training_review)
+                self.pages.setCurrentWidget(training_scroll)
         self.pages.addTab(self.crawler, "网页采集")
         if service.workspace:
             from .document_tools_page import DocumentToolsPage
@@ -138,7 +147,8 @@ class MainWindow(QMainWindow):
         navigation = [
             ("问答工作台", "chat"), ("资料分析", "folder"), ("导入任务", "download"),
             ("知识图谱", "graph"), ("网页采集", "web"), ("知识库管理", "library"),
-            ("同题对比", "compare"), ("多模态评测", "image"), ("量化评测", "chart"),
+            ("办事清单", "folder"), ("获奖加分", "chart"),
+            ("同题对比", "compare"), ("多模态评测", "image"),
             ("训练结果", "trend"),
         ]
         for title, icon in navigation:
@@ -319,6 +329,11 @@ class MainWindow(QMainWindow):
     def select_scope(self, scope):
         self.chat.set_scope((scope[0], tuple(scope[1]) if scope[1] is not None else None, scope[2]))
         self.pages.setCurrentWidget(self.chat)
+
+    def refresh_campus_documents(self, index):
+        page = self.pages.widget(index)
+        if page in (self.checklist, self.award) and not self.busy():
+            page.refresh_documents()
 
     def closeEvent(self, event):
         if self.busy():
