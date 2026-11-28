@@ -1,0 +1,12 @@
+{
+  "workspace": "../zhiyuan-rag",
+  "training_python": "../.zhiyuan-training/Scripts/python.exe",
+  "base_model": "D:/models/Qwen3-8B-small-shards",
+  "stages": {
+    "100": { "run": "20261125-d98cd099", "dataset": "zhiyuan-train.jsonl" },
+    "300": { "run": "20261125-300-977d1db1", "dataset": "training-runs/20261125-300-977d1db1/zhiyuan-train-300.jsonl" },
+    "500": { "run": "20261125-500-ad8f12b7", "dataset": "zhiyuan-train-500.jsonl" }
+  },
+  "validation_loss": "training-runs/20261125-500-ad8f12b7/loss-review-a00950e8/loss-summary.json",
+  "validation_dataset": "zhiyuan-validation.jsonl"
+}

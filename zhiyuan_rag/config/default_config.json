@@ -1,0 +1,59 @@
+{
+  "app": {
+    "portable": false,
+    "workspace": null,
+    "window_width": 1440,
+    "window_height": 900
+  },
+  "model": {
+    "path": "models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    "context": 4096,
+    "threads": 0,
+    "auto_load": true
+  },
+  "embedding": {
+    "mode": "hash",
+    "model": null,
+    "vocab": null
+  },
+  "reranker": {
+    "path": null
+  },
+  "retrieval": {
+    "keyword": "bm25",
+    "top_k": 8,
+    "candidate_pool": 20,
+    "rrf_k": 60,
+    "nprobe": 12,
+    "deep": false,
+    "score_threshold": 0.0,
+    "confidence": null
+  },
+  "generation": {
+    "temperature": 0.2,
+    "max_tokens": 512,
+    "top_p": 0.9
+  },
+  "context": {
+    "budget": 2048,
+    "history_turns": 4
+  },
+  "verification": {
+    "overlap": 0.3,
+    "similarity": 0.45,
+    "max_rounds": 2
+  },
+  "log": {
+    "level": "INFO",
+    "dir": null,
+    "max_bytes": 5242880,
+    "keep_files": 3,
+    "audit_days": 30,
+    "console": false
+  },
+  "monitor": {
+    "enabled": true,
+    "interval_seconds": 30,
+    "leak_slope_mb_per_min": 0.5
+  }
+}

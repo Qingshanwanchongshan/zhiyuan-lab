@@ -1,0 +1,18 @@
+# 知源运行依赖（成员 E 维护）
+# 推荐 Python 3.10–3.12；本项目在 3.10.18 与 3.11.9 上验证。
+# 需要固定版本复现时使用 requirements-lock.txt。
+pypdf>=5.0
+pdfplumber>=0.11
+python-docx>=1.1
+jieba>=0.42
+numpy>=1.26
+pandas>=2.2
+beautifulsoup4>=4.12
+aiohttp>=3.9
+onnxruntime>=1.18
+PySide6-Essentials>=6.8
+matplotlib>=3.8
+psutil>=5.9
+Pillow>=10
+pypdfium2>=4
+cryptography>=42

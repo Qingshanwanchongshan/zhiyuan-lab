@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zhiyuan.local/config_schema.json",
+  "title": "知源运行配置",
+  "description": "成员 E 维护。x-reload=false 的项修改后需要重启程序才能生效。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["app", "model", "embedding", "reranker", "retrieval", "generation", "context", "verification", "log", "monitor"],
+  "properties": {
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["portable", "workspace", "window_width", "window_height"],
+      "properties": {
+        "portable": {
+          "type": "boolean",
+          "default": false,
+          "x-reload": false,
+          "description": "便携模式：数据写在程序同级的 data/ 目录，适合放 U 盘。"
+        },
+        "workspace": {
+          "type": ["string", "null"],
+          "default": null,
+          "x-reload": false,
+          "description": "知识库数据库路径；null 表示使用 LOCALAPPDATA/Zhiyuan。"
+        },
+        "window_width": {"type": "integer", "minimum": 960, "maximum": 3840, "default": 1440, "x-reload": true},
+        "window_height": {"type": "integer", "minimum": 600, "maximum": 2160, "default": 900, "x-reload": true}
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "context", "threads", "auto_load"],
+      "properties": {
+        "backend": {"type": "string", "enum": ["llama_cpp", "vision_server"], "default": "llama_cpp", "x-reload": false},
+        "projector": {"type": "string", "default": "", "x-reload": false},
+        "server": {"type": "string", "default": "", "x-reload": false},
+        "path": {
+          "type": "string",
+          "default": "models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+          "x-reload": false,
+          "description": "本地 GGUF 模型路径，可写相对 models/ 的文件名。"
+        },
+        "context": {"type": "integer", "minimum": 512, "maximum": 32768, "default": 4096, "x-reload": false},
+        "threads": {"type": "integer", "minimum": 0, "maximum": 256, "default": 0, "x-reload": false},
+        "auto_load": {"type": "boolean", "default": true, "x-reload": false}
+      }
+    },
+    "embedding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "model", "vocab"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["hash", "onnx"], "default": "hash", "x-reload": false},
+        "model": {"type": ["string", "null"], "default": null, "x-reload": false},
+        "vocab": {"type": ["string", "null"], "default": null, "x-reload": false}
+      }
+    },
+    "reranker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {"type": ["string", "null"], "default": null, "x-reload": false}
+      }
+    },
+    "retrieval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keyword", "top_k", "candidate_pool", "rrf_k", "nprobe", "deep", "score_threshold", "confidence"],
+      "properties": {
+        "keyword": {"type": "string", "enum": ["bm25", "fts5"], "default": "bm25", "x-reload": false},
+        "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8, "x-reload": true},
+        "candidate_pool": {"type": "integer", "minimum": 10, "maximum": 100, "default": 20, "x-reload": true},
+        "rrf_k": {"type": "integer", "minimum": 10, "maximum": 100, "default": 60, "x-reload": true},
+        "nprobe": {"type": "integer", "minimum": 1, "maximum": 64, "default": 12, "x-reload": true},
+        "deep": {"type": "boolean", "default": false, "x-reload": true},
+        "score_threshold": {
+          "type": "number", "minimum": 0, "maximum": 1, "default": 0.0, "x-reload": true,
+          "description": "融合分下限；0 表示不过滤。RRF 分值量级较小，需按评测集校准。"
+        },
+        "confidence": {
+          "type": ["number", "null"], "minimum": 0, "maximum": 1, "default": null, "x-reload": true,
+          "description": "同配置评测集正确样本的 RRF P10，用于无依据拒答。"
+        }
+      }
+    },
+    "generation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["temperature", "max_tokens", "top_p"],
+      "properties": {
+        "temperature": {"type": "number", "minimum": 0, "maximum": 1.5, "default": 0.2, "x-reload": true},
+        "max_tokens": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512, "x-reload": true},
+        "top_p": {"type": "number", "minimum": 0.1, "maximum": 1.0, "default": 0.9, "x-reload": true}
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budget", "history_turns"],
+      "properties": {
+        "budget": {"type": "integer", "minimum": 512, "maximum": 4096, "default": 2048, "x-reload": false},
+        "history_turns": {"type": "integer", "minimum": 0, "maximum": 20, "default": 4, "x-reload": true}
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["overlap", "similarity", "max_rounds"],
+      "properties": {
+        "overlap": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.3, "x-reload": true},
+        "similarity": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.45, "x-reload": true},
+        "max_rounds": {"type": "integer", "minimum": 0, "maximum": 3, "default": 2, "x-reload": false}
+      }
+    },
+    "log": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "dir", "max_bytes", "keep_files", "audit_days", "console"],
+      "properties": {
+        "level": {"type": "string", "enum": ["DEBUG", "INFO", "WARNING", "ERROR"], "default": "INFO", "x-reload": true},
+        "dir": {"type": ["string", "null"], "default": null, "x-reload": false},
+        "max_bytes": {"type": "integer", "minimum": 1048576, "maximum": 104857600, "default": 5242880, "x-reload": true},
+        "keep_files": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3, "x-reload": true},
+        "audit_days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30, "x-reload": true},
+        "console": {"type": "boolean", "default": false, "x-reload": true}
+      }
+    },
+    "monitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "interval_seconds", "leak_slope_mb_per_min"],
+      "properties": {
+        "enabled": {"type": "boolean", "default": true, "x-reload": true},
+        "interval_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 30, "x-reload": true},
+        "leak_slope_mb_per_min": {"type": "number", "minimum": 0.01, "maximum": 100, "default": 0.5, "x-reload": true}
+      }
+    }
+  }
+}
