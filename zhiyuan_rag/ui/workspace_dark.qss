@@ -1,0 +1,263 @@
+/* 知源暗色主题（Dark Theme） */
+QWidget {
+    background: #14131c;
+    color: #e6e2f2;
+    font-size: 13px;
+}
+
+#workspace {
+    background: #121119;
+}
+
+#sidebar {
+    background: #181624;
+    border-right: 1px solid #2b2740;
+}
+
+#brandMark {
+    background: #7558e0;
+    color: #ffffff;
+    border-radius: 10px;
+    font-size: 17px;
+    font-weight: 700;
+}
+
+#brand {
+    color: #f3f0ff;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+#workspaceSwitcherCombo {
+    background: #221f33;
+    border: 1px solid #383354;
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: #efeaff;
+    font-weight: 600;
+}
+
+#navigation {
+    background: transparent;
+    border: none;
+    outline: none;
+}
+
+#navigation::item {
+    padding: 7px 10px;
+    border-radius: 8px;
+    margin: 1px 0;
+    color: #c8c1df;
+}
+
+#navigation::item:hover {
+    background: #242136;
+}
+
+#navigation::item:selected {
+    background: #2d2748;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+#navMarker {
+    background: #9b82ff;
+    border-radius: 2px;
+}
+
+#sidebarButton {
+    background: #222031;
+    border: 1px solid #35304f;
+    border-radius: 8px;
+    padding: 8px 10px;
+    color: #dfd9f5;
+    text-align: left;
+}
+
+#sidebarButton:hover {
+    background: #2d2942;
+}
+
+#workspaceHeader {
+    background: #1a1826;
+    border: 1px solid #2c2842;
+    border-radius: 12px;
+}
+
+#pageTitle {
+    font-size: 16px;
+    font-weight: 700;
+    color: #f2efff;
+}
+
+#workspaceJump {
+    background: #252236;
+    border: 1px solid #393456;
+    border-radius: 8px;
+    padding: 5px 12px;
+    color: #c7bfe0;
+}
+
+#workspaceJump:hover {
+    background: #302c47;
+    color: #ffffff;
+}
+
+#modelStatus {
+    background: #22283a;
+    border: 1px solid #344161;
+    border-radius: 10px;
+    padding: 4px 10px;
+    color: #9ec5ff;
+    font-size: 12px;
+}
+
+#panel, #campusCard {
+    background: #1b1928;
+    border: 1px solid #2d2942;
+    border-radius: 12px;
+}
+
+#sectionTitle {
+    font-size: 14px;
+    font-weight: 700;
+    color: #f0ecff;
+}
+
+#muted, #chatStatus, #campusStatus {
+    color: #a49cb9;
+    font-size: 12px;
+}
+
+#composer {
+    background: #1f1d2e;
+    border: 1px solid #373154;
+    border-radius: 14px;
+}
+
+#questionInput, QPlainTextEdit, QTextBrowser, QTextEdit, QLineEdit, QListWidget, QComboBox {
+    background: #171522;
+    border: 1px solid #312c4a;
+    border-radius: 8px;
+    color: #eae6f7;
+    selection-background-color: #6246c2;
+    selection-color: #ffffff;
+}
+
+QLineEdit, QComboBox {
+    padding: 5px 8px;
+}
+
+QPushButton {
+    background: #252236;
+    border: 1px solid #3a3457;
+    border-radius: 8px;
+    padding: 6px 12px;
+    color: #e8e3f8;
+}
+
+QPushButton:hover {
+    background: #312d49;
+}
+
+QPushButton:disabled {
+    background: #1a1825;
+    color: #6b6482;
+    border-color: #272338;
+}
+
+QPushButton#primary {
+    background: #6f52db;
+    border: 1px solid #8569ed;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+QPushButton#primary:hover {
+    background: #7f63e8;
+}
+
+QPushButton#quiet {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #bdb5d8;
+    padding: 4px 9px;
+}
+
+QPushButton#quiet:hover, QPushButton#quiet:checked {
+    background: #27243a;
+    border-color: #3a3556;
+    color: #ffffff;
+}
+
+QPushButton#welcomeAction {
+    background: #232034;
+    border: 1px solid #3b3559;
+    border-radius: 12px;
+    padding: 12px 18px;
+    color: #f2efff;
+    font-weight: 600;
+}
+
+#welcomeTitle {
+    font-size: 26px;
+    font-weight: 700;
+    color: #f5f2ff;
+}
+
+#campusResultPanel {
+    background: #182b27;
+    border: 1px solid #27534a;
+    border-radius: 10px;
+}
+
+#campusScore {
+    font-size: 20px;
+    font-weight: 700;
+    color: #6ce5c4;
+}
+
+#campusFormula {
+    color: #b7ded3;
+}
+
+QTabWidget::pane {
+    border: 1px solid #2c2842;
+    border-radius: 10px;
+    background: #171523;
+}
+
+QTabBar::tab {
+    background: #1d1b2b;
+    color: #afa7c7;
+    border: 1px solid #2d2942;
+    border-bottom: none;
+    padding: 7px 14px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    margin-right: 4px;
+}
+
+QTabBar::tab:selected {
+    background: #2b2642;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+}
+
+QScrollBar::handle:vertical {
+    background: #3a3554;
+    border-radius: 4px;
+    min-height: 28px;
+}
+
+QToolTip {
+    background: #262338;
+    color: #f3f0ff;
+    border: 1px solid #48416a;
+    padding: 4px 8px;
+}

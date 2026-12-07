@@ -448,10 +448,15 @@ class ObservedService:
                 status = fields_extra.get("status", "cancelled")
                 tokens_out = estimate_text_tokens(answer) if answer else 0
                 if "tokens_in" not in fields_extra:
-                    fields_extra["tokens_in"] = sum(
-                        estimate_text_tokens(str(message.get("content", "")))
-                        for message in options.get("history") or []
-                    )
+                    tokens_in = 0
+                    for message in options.get("history") or []:
+                        if isinstance(message, dict):
+                            tokens_in += estimate_text_tokens(str(message.get("content", "")))
+                        elif isinstance(message, (tuple, list)):
+                            tokens_in += sum(estimate_text_tokens(str(part)) for part in message)
+                        else:
+                            tokens_in += estimate_text_tokens(str(message))
+                    fields_extra["tokens_in"] = tokens_in
                 fields = {
                     "request_id": str(request_id),
                     "session_id": options.get("session_id") or "-",

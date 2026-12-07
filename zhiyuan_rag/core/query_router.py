@@ -9,6 +9,11 @@ from .interfaces import Hit, QueryPlan
 class RuleQueryRouter:
     def route(self, query: str) -> QueryPlan:
         query = query.strip()
+        if re.search(
+            r"你知道(?:些)?什么|有什么(?:内容|资料|文档|文件)|讲了什么|写了什么|主要内容|总结一下|概括一下|概览|介绍一下|目录是什么|全部内容",
+            query, re.I,
+        ):
+            return QueryPlan("overview", (query,), 0.5, 0.5)
         if re.search(r"比较|区别|对比|差异|\bcompare\b", query, re.I):
             return QueryPlan("compare", (query,), 0.65, 0.35)
         parts = tuple(

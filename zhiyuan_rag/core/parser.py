@@ -247,17 +247,24 @@ class DocumentParser:
 
         repeated = self._repeated_edge_lines(pages)
         size_counter = Counter(round(float(c["size"]) * 2) / 2 for page in pages for c in page["chars"])
-        long_sizes = [
-            median(float(c["size"]) for seg in ln["segments"] for c in seg)
-            for page in pages
-            for ln in page["lines"]
-            if len(ln["text"]) >= 20
-        ]
+        line_sizes = Counter()
+        long_sizes = []
+        for page in pages:
+            for ln in page["lines"]:
+                sz = round(median(float(c["size"]) for seg in ln["segments"] for c in seg) * 2) / 2
+                line_sizes[sz] += 1
+                if len(ln["text"]) >= 20:
+                    long_sizes.append(sz)
+        total_lines = sum(line_sizes.values()) or 1
         body_size = median(long_sizes) if long_sizes else (
             size_counter.most_common(1)[0][0] if size_counter else 10.0
         )
         big_sizes = sorted(
-            (s for s in size_counter if s >= body_size * 1.1 and s - body_size >= 1.0),
+            (
+                s for s in size_counter
+                if s >= body_size * 1.1 and s - body_size >= 1.0
+                and not (line_sizes[s] >= 5 and line_sizes[s] / total_lines >= 0.25)
+            ),
             reverse=True,
         )
         level_of = {s: min(idx + 1, 3) for idx, s in enumerate(big_sizes)}
@@ -418,23 +425,41 @@ class DocumentParser:
         key = re.sub(r"\d+", "#", line["text"].strip())
         if at_edge and key in repeated:
             return True
-        # 页脚纯页码
-        if line["bottom"] > height * 0.92 and re.fullmatch(r"[-—\s]*\d{1,3}[-—\s]*", line["text"].strip()):
+        # 页脚纯页码或 2/10 格式
+        if line["bottom"] > height * 0.90 and re.fullmatch(r"[-—\s]*\d{1,4}(?:\s*/\s*\d{1,4})?[-—\s]*", line["text"].strip()):
             return True
         return False
 
     def _pdf_heading_level(self, line: dict, level_of: dict[float, int], pno: int) -> int:
-        """按字号分档判标题：封面页不判，避免把校名、课程名当成章节。"""
+        """按字号分档 + 编号结构判标题：避免把正文折行或封面误判为章节。"""
         if pno <= 1:
             return 0
         text = line["text"].strip()
-        if not text or len(text) > 40:
+        if not text or len(text) > 36:
             return 0
-        if text.endswith(("。", "，", "；", "：", ".", ",", ";", ":")):
+        if text.endswith(("。", "，", "；", "：", ".", ",", ";", ":", "的", "了", "和", "与")):
             return 0
+        # 行内出现句号/分号/冒号后仍有内容，通常是折行正文而非标题
+        if re.search(r"[。；！？!?]", text):
+            return 0
+        if "，" in text and len(text) > 16:
+            return 0
+        numbered = bool(re.match(
+            r"^(?:\d+(?:\.\d+)*[.、\s]|[一二三四五六七八九十]+[、.]|[（(][一二三四五六七八九十\d]+[）)]|第[一二三四五六七八九十\d]+[章节条款]|附件\s*\d+)",
+            text,
+        ))
         size = round(max(float(c["size"]) for seg in line["segments"] for c in seg) * 2) / 2
         level = level_of.get(size, 0)
         if not level:
+            if numbered and len(text) <= 28:
+                if re.match(r"^[一二三四五六七八九十]+[、.]|第[一二三四五六七八九十\d]+章|附件\s*\d+", text):
+                    return 1
+                if re.match(r"^[（(][一二三四五六七八九十]+[）)]", text):
+                    return 2
+                if re.match(r"^[（(]\d+[）)]", text) and len(text) <= 22:
+                    return 3
+            return 0
+        if not numbered and len(text) > 26:
             return 0
         # 有编号的标题按编号深度定层级，比字号更可靠
         m = re.match(r"^(\d+(?:\.\d+)*)[.、]?\s+", text)

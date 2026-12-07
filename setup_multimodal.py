@@ -124,7 +124,8 @@ def main():
     manager = ConfigManager(user_path=config_path)
     manager.update({"model.backend": "vision_server", "model.path": str(FILES[0][1]),
                     "model.projector": str(FILES[1][1]), "model.server": str(server),
-                    "model.context": 16384, "model.auto_load": True})
+                    "model.context": 16384, "model.auto_load": True,
+                    "context.budget": 10240, "generation.max_tokens": 2048, "retrieval.top_k": 12})
     print(f"Activated Qwen3-VL-8B-Instruct in {config_path}", flush=True)
 
 

@@ -186,6 +186,20 @@ class WorkspaceStore:
         with self.connect() as db:
             return db.execute("SELECT id, title FROM sessions ORDER BY created DESC").fetchall()
 
+    def rename_session(self, session_id: str, title: str):
+        clean = " ".join(title.split())[:60]
+        if not clean:
+            raise ValueError("会话名称不能为空")
+        with self.connect() as db:
+            db.execute("UPDATE sessions SET title=? WHERE id=?", (clean, session_id))
+            self.log(db, "重命名会话", "完成", clean)
+
+    def delete_session(self, session_id: str):
+        with self.connect() as db:
+            db.execute("DELETE FROM turns WHERE session_id=?", (session_id,))
+            db.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            self.log(db, "删除会话", "完成", session_id[:12])
+
     def turns(self, session):
         with self.connect() as db:
             rows = db.execute("SELECT * FROM turns WHERE session_id=? ORDER BY created, id", (session,))

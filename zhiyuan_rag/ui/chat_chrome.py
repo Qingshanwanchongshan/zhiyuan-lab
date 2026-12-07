@@ -3,9 +3,12 @@
 import ctypes
 import math
 import os
+from pathlib import Path
+import tempfile
+from uuid import uuid4
 
 from PySide6.QtCore import QEasingCurve, Property, QPointF, Qt, QPropertyAnimation, Signal
-from PySide6.QtGui import QColor, QPainter, QRadialGradient
+from PySide6.QtGui import QColor, QImage, QPainter, QRadialGradient
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QWidget
 
 
@@ -21,14 +24,52 @@ def motion_enabled():
 
 class PromptInput(QPlainTextEdit):
     submitted = Signal()
+    image_pasted = Signal(str)
+    files_dropped = Signal(list)
 
     def __init__(self):
         super().__init__()
         self.composing = False
+        self.setAcceptDrops(True)
         self.document().setDocumentMargin(4)
         self.setTabChangesFocus(True)
         self.textChanged.connect(self.fit_height)
         self.fit_height()
+
+    def canInsertFromMimeData(self, source):
+        if source.hasImage() or source.hasUrls():
+            return True
+        return super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        if source.hasImage():
+            img = source.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                path = Path(tempfile.gettempdir()) / f"zhiyuan-paste-{uuid4().hex[:10]}.png"
+                if img.save(str(path), "PNG"):
+                    self.image_pasted.emit(str(path))
+                    return
+        if source.hasUrls():
+            paths = [u.toLocalFile() for u in source.urls() if u.isLocalFile()]
+            if paths:
+                self.files_dropped.emit(paths)
+                return
+        super().insertFromMimeData(source)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.files_dropped.emit(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
     def fit_height(self):
         lines = sum(max(1, block.layout().lineCount()) for block in self.blocks())

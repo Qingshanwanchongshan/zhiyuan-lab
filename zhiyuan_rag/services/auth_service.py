@@ -1,6 +1,7 @@
 """Local account service backed by the shared SQLite database."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 
 from ..infra.db import Database, utc_now
@@ -60,7 +61,7 @@ class AuthService:
 
     @scope_to_owner("owner_id")
     def get_user(self, owner_id: int | None = None) -> User:
-        with self.database.connect() as connection:
+        with closing(self.database.connect()) as connection:
             row = connection.execute(
                 "SELECT id,username,role,disabled FROM users WHERE id=?", (owner_id,),
             ).fetchone()

@@ -54,9 +54,16 @@ class AdminPage(QWidget):
         layout.addLayout(row)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["时间", "操作", "结果", "详情"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table, 1)
+        self.refresh()
+
+    def reload_workspace(self):
+        self.store = self.service.workspace
         self.refresh()
 
     def refresh(self):

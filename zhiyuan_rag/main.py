@@ -329,13 +329,21 @@ def main(argv=None) -> int:
     from .ui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
     app.setApplicationName("知源")
     app.setApplicationVersion(resource.APP_VERSION)
     reporter = _install_error_dialog(app)
     logmod.install_exception_hooks(reporter)
     logmod.install_qt_message_handler()
 
+    from .core.pretrain_backend import build_pretrain_backend
+
     backend, embedder, reranker, keyword, model_resolution, notes = _build_components(manager.snapshot)
+    try:
+        pretrain_backend, pretrain_label = build_pretrain_backend(manager.snapshot)
+    except Exception as exc:
+        pretrain_backend, pretrain_label = None, "训练前基座模型"
+        log.warning("训练前模型接口初始化跳过：%s", exc)
     log.info("组件状态：%s", "；".join(notes))
 
     workspace = _workspace_path(manager.snapshot, args)
@@ -344,6 +352,7 @@ def main(argv=None) -> int:
         service = QuestionService(
             embedder=embedder, backend=backend, keyword_index=keyword,
             pair_scores=reranker, workspace_path=workspace, runtime_config=manager.snapshot,
+            pretrain_backend=pretrain_backend, pretrain_label=pretrain_label,
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         log.exception("工作区打开失败")
@@ -362,6 +371,12 @@ def main(argv=None) -> int:
         service.budget = int(change.snapshot.get("context.budget", service.budget))
         service.verifier.overlap = float(change.snapshot.get("verification.overlap", 0.30))
         service.verifier.similarity = float(change.snapshot.get("verification.similarity", 0.45))
+        if any(key.startswith("model.pretrain_") for key in change.changed):
+            try:
+                pt_backend, pt_label = build_pretrain_backend(change.snapshot)
+                service.set_pretrain_backend(pt_backend, label=pt_label)
+            except Exception as exc:
+                log.warning("训练前模型热更新失败：%s", exc)
         log.info("配置已更新 revision=%s 变更=%s", change.snapshot.revision, ", ".join(change.changed))
         logmod.audit("修改配置", target="config.json", result="ok",
                      detail=", ".join(change.changed) or "无字段变化")

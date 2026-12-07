@@ -6,22 +6,25 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSettings, QTimer, QUrl, Qt, QSize
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontDatabase, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QApplication, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QGraphicsOpacityEffect, QPushButton, QScrollArea, QSizePolicy, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..infra.resource import resource_path
+from ..services.workspace_manager import WorkspaceManager, get_template
+from ..services.workspace_memory import WorkspaceMemoryStore
 from .chat_chrome import motion_enabled
 from .chat_page import ChatPage
 from .diagnostics_dialog import DiagnosticsDialog, SettingsDialog
 from .lab_page import ComparePage
 from .kb_graph_page import GraphPage
-from .campus_pages import ChecklistPage
+from .campus_pages import AwardPage, ChecklistPage
 from .crawler_page import CrawlerPage
 from .admin_page import AdminPage
 from .navigation_icons import navigation_icon
+from .workspace_hub_page import WorkspaceHubPage
 
 
 def configure_workstation_font():
@@ -50,25 +53,54 @@ class MainWindow(QMainWindow):
         self.diagnostics_dialog = None
         self.team_dialog = None
         self.conflict_dialog = None
-        self.setWindowTitle("知源 · 本地知识库问答")
+        self.workspace_manager = None
+        self.workspace_hub = None
+        self.checklist = None
+        self.award = None
+        self.document_tools = None
+        self.import_queue = None
+        self.admin = None
+        self._appearance = QSettings("ZhiYuan", "Appearance")
+        self._dark_theme = self._appearance.value("dark_theme", False, type=bool)
+        if service.workspace is not None:
+            self.workspace_manager = WorkspaceManager(
+                service.workspace.path.parent,
+                default_db_path=service.workspace.path,
+            )
+            self._apply_workspace_instructions()
+        self.setWindowTitle("知源 · 本地多工作区知识库")
         self.resize(1400, 880)
-        self.setStyleSheet(resource_path("ui", "workspace.qss").read_text(encoding="utf-8"))
         self.chat = ChatPage(service)
-        self.lab = ComparePage(service, lambda: self.busy(self.lab))
+        self.lab = ComparePage(service, lambda: self.busy(self.lab), config=config)
         self.crawler = CrawlerPage(service, lambda: self.busy(self.crawler))
+        self.apply_theme(self._dark_theme)
         self.chat.other_busy = lambda: self.busy(self.chat)
         self.tasks = (self.chat, self.lab, self.crawler)
         self.pages = QTabWidget()
         self.pages.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.pages.addTab(self.chat, "问答工作台")
-        self.pages.addTab(self.lab, "同题对比")
+        if self.workspace_manager is not None:
+            self.workspace_hub = WorkspaceHubPage(service, self.workspace_manager, self.busy)
+            self.tasks += (self.workspace_hub,)
+            self.pages.addTab(self.workspace_hub, "工作区与记忆")
+            self.workspace_hub.workspace_switched.connect(self.switch_workspace)
+            self.workspace_hub.workspace_meta_changed.connect(self.on_workspace_meta_changed)
+            self.workspace_hub.documents_changed.connect(self.notify_documents_changed)
+            self.chat.memory_saved.connect(self.on_memory_saved)
+        self.pages.addTab(self.lab, "训练前后对比")
         self.graph = GraphPage(service)
         self.graph.refresh()
         self.pages.addTab(self.graph, "知识图谱")
         if service.workspace:
-            self.checklist = ChecklistPage(service, lambda: self.busy(self.checklist))
-            self.tasks += (self.checklist,)
-            self.pages.addTab(self.checklist, "办事清单")
+            cat_provider = (
+                (lambda: self.workspace_manager.active.checklist_categories)
+                if self.workspace_manager is not None else None
+            )
+            self.checklist = ChecklistPage(service, lambda: self.busy(self.checklist), categories_provider=cat_provider)
+            self.award = AwardPage(service, lambda: self.busy(self.award))
+            self.tasks += (self.checklist, self.award)
+            self.pages.addTab(self.checklist, "核查清单")
+            self.pages.addTab(self.award, "规则核算")
             self.pages.currentChanged.connect(self.refresh_campus_documents)
             for page in (self.chat, self.crawler):
                 page.runner.idle.connect(lambda: self.refresh_campus_documents(self.pages.currentIndex()))
@@ -78,6 +110,7 @@ class MainWindow(QMainWindow):
         self.tasks += (self.visual_eval,)
         self.pages.addTab(self.visual_eval, "多模态评测")
         project_root = Path(__file__).resolve().parents[2]
+        self.training_scroll = None
         if (project_root / "config.json").is_file():
             from .training_review import TrainingReviewPage
 
@@ -86,9 +119,15 @@ class MainWindow(QMainWindow):
             training_scroll.setFrameShape(QFrame.Shape.NoFrame)
             training_scroll.viewport().setObjectName("trainingViewport")
             training_scroll.setWidget(self.training_review)
+            self.training_scroll = training_scroll
             self.pages.addTab(training_scroll, "训练结果")
+            self.lab.open_training_review_requested.connect(
+                lambda: self.pages.setCurrentWidget(self.training_scroll)
+            )
             if os.environ.get("ZHIYUAN_SHOW_TRAINING_REVIEW") == "1":
                 self.pages.setCurrentWidget(training_scroll)
+        else:
+            self.lab.open_logs_btn.hide()
         self.pages.addTab(self.crawler, "网页采集")
         if service.workspace:
             from .document_tools_page import DocumentToolsPage
@@ -139,16 +178,32 @@ class MainWindow(QMainWindow):
         brand.addWidget(QLabel("知源", objectName="brand"))
         brand.addStretch()
         navigation_layout.addLayout(brand)
-        navigation_layout.addSpacing(14)
+        self.workspace_combo = None
+        if self.workspace_manager is not None:
+            ws_row = QHBoxLayout()
+            ws_row.setSpacing(4)
+            self.workspace_combo = QComboBox(objectName="workspaceSwitcherCombo")
+            self.workspace_combo.setToolTip("切换项目工作区（进程内热切换）")
+            self.workspace_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.workspace_combo.setMinimumContentsLength(6)
+            self.workspace_combo.activated.connect(self._on_sidebar_workspace_selected)
+            ws_add = QPushButton("+", objectName="quiet")
+            ws_add.setFixedWidth(28)
+            ws_add.setToolTip("新建项目工作区")
+            ws_add.clicked.connect(lambda: self.workspace_hub.create_workspace_flow() if self.workspace_hub else None)
+            ws_row.addWidget(self.workspace_combo, 1)
+            ws_row.addWidget(ws_add)
+            navigation_layout.addLayout(ws_row)
+            self._refresh_workspace_combo()
+        navigation_layout.addSpacing(8)
         self.navigation = QListWidget(objectName="navigation")
         self.navigation.setAccessibleName("主要导航")
         self.navigation.setIconSize(QSize(18, 18))
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         groups = (
-            ("工作台", (("问答工作台", "chat"), ("资料分析", "folder"), ("知识图谱", "graph"))),
-            ("资料工具", (("导入任务", "download"), ("网页采集", "web"),
-                        ("知识库管理", "library"), ("办事清单", "folder"))),
-            ("验证与评测", (("同题对比", "compare"), ("多模态评测", "image"), ("训练结果", "trend"))),
+            ("工作台", (("问答工作台", "chat"), ("工作区与记忆", "library"), ("资料分析", "folder"), ("知识图谱", "graph"))),
+            ("效率与管理", (("核查清单", "folder"), ("规则核算", "compare"), ("知识库管理", "library"))),
+            ("模型评测", (("训练前后对比", "compare"),)),
         )
         for name, entries in groups:
             section = QListWidgetItem(name)
@@ -191,6 +246,10 @@ class MainWindow(QMainWindow):
         header.addWidget(jump)
         jump_key = QShortcut(QKeySequence("Ctrl+K"), self)
         jump_key.activated.connect(self.open_workspace_switcher)
+        QShortcut(QKeySequence("Ctrl+N"), self).activated.connect(self._shortcut_new_session)
+        QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(self._shortcut_import)
+        QShortcut(QKeySequence("Escape"), self).activated.connect(self._shortcut_stop)
+        QShortcut(QKeySequence("Ctrl+Shift+D"), self).activated.connect(self.toggle_theme)
         mode = ("Qwen3-VL · 按需加载" if getattr(service.backend, "supports_images", False)
                 else "本地模型已加载") if service.backend else "原文摘录模式"
         header.addWidget(QLabel(mode, objectName="modelStatus"))
@@ -248,23 +307,176 @@ class MainWindow(QMainWindow):
     def finish_page_transition(self):
         self.page_effect.setEnabled(False)
 
+    # ------------------------------------------------------------ 多工作区与主题
+    @staticmethod
+    def _build_palette(dark: bool) -> QPalette:
+        palette = QPalette()
+        if dark:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#14131c"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#e6e2f2"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#171522"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#1e1b2d"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#eae6f7"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#252236"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#e8e3f8"))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor("#6f52db"))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#857da0"))
+        else:
+            palette.setColor(QPalette.ColorRole.Window, QColor("#f9f8fc"))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor("#29233d"))
+            palette.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#faf8fe"))
+            palette.setColor(QPalette.ColorRole.Text, QColor("#29233d"))
+            palette.setColor(QPalette.ColorRole.Button, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.ButtonText, QColor("#29233d"))
+            palette.setColor(QPalette.ColorRole.Highlight, QColor("#6246c2"))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+            palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#8a829c"))
+        return palette
+
+    def apply_theme(self, dark: bool):
+        self._dark_theme = bool(dark)
+        self._appearance.setValue("dark_theme", self._dark_theme)
+        app = QApplication.instance()
+        qss_name = "workspace_dark.qss" if self._dark_theme else "workspace.qss"
+        qss = resource_path("ui", qss_name).read_text(encoding="utf-8")
+        if app is not None:
+            app.setStyle("Fusion")
+            app.setPalette(self._build_palette(self._dark_theme))
+            app.setStyleSheet(qss)
+        self.setStyleSheet(qss)
+        if hasattr(self, "chat") and self.chat is not None:
+            self.chat.set_dark_theme(self._dark_theme)
+        if hasattr(self, "lab") and self.lab is not None:
+            self.lab.set_dark_theme(self._dark_theme)
+        if hasattr(self, "theme_action") and self.theme_action is not None:
+            self.theme_action.blockSignals(True)
+            self.theme_action.setChecked(self._dark_theme)
+            self.theme_action.blockSignals(False)
+
+    def toggle_theme(self):
+        self.apply_theme(not self._dark_theme)
+        self.statusBar().showMessage("已切换为深色主题" if self._dark_theme else "已切换为浅色主题", 4000)
+
+    def _apply_workspace_instructions(self):
+        if self.workspace_manager is None or self.service.workspace is None:
+            return
+        pinned = WorkspaceMemoryStore(self.service.workspace).list(pinned_only=True)
+        self.service.workspace_instructions = self.workspace_manager.active.effective_instructions(pinned)
+
+    def _refresh_workspace_combo(self):
+        if self.workspace_combo is None or self.workspace_manager is None:
+            return
+        active = self.workspace_manager.active
+        self.workspace_combo.blockSignals(True)
+        self.workspace_combo.clear()
+        for profile in self.workspace_manager.list_workspaces():
+            prefix = "★ " if profile.pinned else ""
+            self.workspace_combo.addItem(f"{prefix}{profile.name}", profile.id)
+        idx = self.workspace_combo.findData(active.id)
+        if idx >= 0:
+            self.workspace_combo.setCurrentIndex(idx)
+        self.workspace_combo.blockSignals(False)
+        tpl = get_template(active.template)
+        self.setWindowTitle(f"知源 · {active.name} ({tpl.name})")
+
+    def _on_sidebar_workspace_selected(self, index: int):
+        if self.workspace_combo is None:
+            return
+        ws_id = self.workspace_combo.itemData(index)
+        if ws_id and self.workspace_manager and ws_id != self.workspace_manager.active.id:
+            self.switch_workspace(ws_id)
+
+    def switch_workspace(self, ws_id: str):
+        """Hot-switch the active project workspace in-process across all pages."""
+        if self.workspace_manager is None:
+            return
+        if self.busy():
+            QMessageBox.information(self, "请稍候", "当前有后台任务正在运行，请等待或停止后再切换工作区。")
+            self._refresh_workspace_combo()
+            return
+        profile = self.workspace_manager.activate(ws_id)
+        try:
+            self.service.switch_workspace(Path(profile.db_path), instructions=profile.effective_instructions())
+            self._apply_workspace_instructions()
+        except Exception as exc:
+            QMessageBox.warning(self, "切换工作区失败", str(exc))
+            self._refresh_workspace_combo()
+            return
+        self._refresh_workspace_combo()
+        for page in (
+            self.chat, self.workspace_hub, self.checklist, self.award,
+            self.document_tools, self.import_queue, self.admin, self.team_dialog,
+        ):
+            if page is not None and hasattr(page, "reload_workspace"):
+                page.reload_workspace()
+        self.graph.refresh()
+        self.statusBar().showMessage(f"已切换到工作区「{profile.name}」", 5000)
+
+    def on_workspace_meta_changed(self):
+        self._apply_workspace_instructions()
+        self._refresh_workspace_combo()
+
+    def on_memory_saved(self):
+        self._apply_workspace_instructions()
+        if self.workspace_hub is not None:
+            self.workspace_hub.refresh_memories()
+
+    def notify_documents_changed(self):
+        self.chat.refresh_documents()
+        self.graph.refresh()
+        if self.document_tools is not None:
+            self.document_tools.refresh()
+        if self.checklist is not None:
+            self.checklist.refresh_documents()
+        if self.award is not None:
+            self.award.refresh_documents()
+        if self.workspace_hub is not None:
+            self.workspace_hub.refresh_radar_docs()
+        if self.team_dialog is not None:
+            self.team_dialog.refresh_local_documents()
+
+    def _shortcut_new_session(self):
+        if self.service.workspace:
+            self.pages.setCurrentWidget(self.chat)
+            self.chat.create_session()
+            self.chat.question.setFocus()
+
+    def _shortcut_import(self):
+        self.pages.setCurrentWidget(self.chat)
+        self.chat.import_files()
+
+    def _shortcut_stop(self):
+        if self.chat.runner.thread is not None:
+            self.chat.stop_task()
+
     def open_workspace_switcher(self):
         dialog = QDialog(self, objectName="workspaceSwitcher")
-        dialog.setWindowTitle("快速切换")
-        dialog.resize(455, 420)
+        dialog.setWindowTitle("全局命令面板 · Ctrl+K")
+        dialog.resize(520, 460)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(17, 17, 17, 14)
         layout.setSpacing(10)
-        search = QLineEdit(placeholderText="搜索页面或操作…", objectName="workspaceSearch")
-        search.setAccessibleName("搜索工作台页面与操作")
+        search = QLineEdit(placeholderText="搜索工作区、页面或操作…", objectName="workspaceSearch")
+        search.setAccessibleName("搜索工作区、页面与操作")
         results = QListWidget(objectName="workspaceSearchResults")
         results.setAccessibleName("快速切换结果")
         layout.addWidget(search)
         layout.addWidget(results)
-        actions = [
-            ("切换到 " + self.pages.tabText(index), lambda index=index: self.pages.setCurrentIndex(index))
-            for index in range(self.pages.count())
-        ]
+        actions = []
+
+        if self.workspace_manager is not None:
+            active_id = self.workspace_manager.active.id
+            for profile in self.workspace_manager.list_workspaces():
+                tag = "（当前）" if profile.id == active_id else ""
+                tpl = get_template(profile.template).name
+                actions.append((
+                    f"工作区：{profile.name}{tag}  [{tpl}]",
+                    lambda wid=profile.id: self.switch_workspace(wid),
+                ))
+            actions.append(("新建项目工作区…", lambda: self.workspace_hub.create_workspace_flow()))
+            actions.append(("同步当前工作区本地文件夹", lambda: (self.pages.setCurrentWidget(self.workspace_hub), self.workspace_hub.sync_folders_now())))
 
         def new_conversation():
             self.pages.setCurrentWidget(self.chat)
@@ -272,7 +484,17 @@ class MainWindow(QMainWindow):
             self.chat.question.setFocus()
 
         if self.service.workspace:
-            actions.insert(0, ("新建会话", new_conversation))
+            actions.append(("新建会话 (Ctrl+N)", new_conversation))
+            actions.append(("团队资料、审核与同步…", self.open_team))
+            actions.append(("文档冲突与变化影响…", self.open_conflicts))
+        actions.append(("切换深色 / 浅色主题 (Ctrl+Shift+D)", self.toggle_theme))
+        if self.config is not None:
+            actions.append(("打开设置与配置…", self.open_settings))
+        actions.append(("打开运行诊断…", self.open_diagnostics))
+        actions.extend(
+            ("页面：" + self.pages.tabText(index), lambda index=index: self.pages.setCurrentIndex(index))
+            for index in range(self.pages.count())
+        )
         selected = []
 
         def filter_actions():
@@ -286,7 +508,7 @@ class MainWindow(QMainWindow):
             if results.count():
                 results.setCurrentRow(0)
             else:
-                empty = QListWidgetItem("未找到匹配的页面或操作")
+                empty = QListWidgetItem("未找到匹配的工作区、页面或操作")
                 empty.setFlags(Qt.ItemFlag.NoItemFlags)
                 results.addItem(empty)
 
@@ -329,20 +551,32 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         tools = self.menuBar().addMenu("工具")
         self.tools_menu = tools
-        motion_settings = QSettings("ZhiYuan", "Appearance")
+        motion_settings = self._appearance
         motion = QAction("界面动效", self, checkable=True)
         motion.setChecked(motion_settings.value("motion", True, type=bool))
         QApplication.instance().setProperty("zhiyuanMotion", motion.isChecked())
         motion.toggled.connect(lambda enabled: self.set_motion(motion_settings, enabled))
         tools.addAction(motion)
+        self.theme_action = QAction("深色主题 (Ctrl+Shift+D)", self, checkable=True)
+        self.theme_action.setChecked(self._dark_theme)
+        self.theme_action.toggled.connect(self.apply_theme)
+        tools.addAction(self.theme_action)
         if self.service.workspace:
-            team = QAction("团队资料与审核…", self)
+            team = QAction("团队资料、审核与同步…", self)
             team.triggered.connect(self.open_team)
             tools.addAction(team)
             conflict = QAction("文档冲突与变化影响…", self)
             conflict.triggered.connect(self.open_conflicts)
             tools.addAction(conflict)
             tools.addSeparator()
+        advanced_menu = tools.addMenu("更多工具与评测实验室")
+        for title in ("导入任务", "网页采集", "训练前后对比", "多模态评测", "训练结果"):
+            idx = next((i for i in range(self.pages.count()) if self.pages.tabText(i) == title), None)
+            if idx is not None:
+                act = QAction(title, self)
+                act.triggered.connect(lambda _checked=False, target=idx: self.pages.setCurrentIndex(target))
+                advanced_menu.addAction(act)
+        tools.addSeparator()
         if self.config is not None:
             settings = QAction("设置与配置…", self)
             settings.triggered.connect(self.open_settings)
@@ -351,7 +585,7 @@ class MainWindow(QMainWindow):
         diagnostics.triggered.connect(self.open_diagnostics)
         tools.addAction(diagnostics)
         tools.addSeparator()
-        workspace = QAction("打开其他工作区…", self)
+        workspace = QAction("导入或切换外部工作区…", self)
         workspace.triggered.connect(self.choose_workspace)
         tools.addAction(workspace)
         logs = QAction("打开日志目录", self)
@@ -366,16 +600,21 @@ class MainWindow(QMainWindow):
         tools.addAction(about)
 
     def choose_workspace(self):
-        path, _ = QFileDialog.getOpenFileName(self, "打开工作区", "", "SQLite (*.sqlite3 *.db)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开或导入工作区", "", "工作区数据库或项目包 (*.sqlite3 *.db *.zyws *.zip)"
+        )
         if path:
             self.open_workspace(path)
 
     def open_team(self):
         from .team_dialog import TeamDialog
 
-        if self.team_dialog is None or not self.team_dialog.isVisible():
-            self.team_dialog = TeamDialog(self.service, self)
+        if self.team_dialog is None:
+            self.team_dialog = TeamDialog(self.service, self, workspace_manager=self.workspace_manager)
             self.team_dialog.runner.idle.connect(self.check_close)
+            self.team_dialog.documents_synced.connect(self.notify_documents_changed)
+        else:
+            self.team_dialog.reload_workspace()
         self.team_dialog.show()
         self.team_dialog.raise_()
         self.team_dialog.activateWindow()
@@ -383,7 +622,7 @@ class MainWindow(QMainWindow):
     def open_conflicts(self):
         from .conflict_dialog import ConflictDialog
 
-        if self.conflict_dialog is None or not self.conflict_dialog.isVisible():
+        if self.conflict_dialog is None:
             self.conflict_dialog = ConflictDialog(self.service, self)
             self.conflict_dialog.runner.idle.connect(self.check_close)
         self.conflict_dialog.show()
@@ -391,7 +630,24 @@ class MainWindow(QMainWindow):
         self.conflict_dialog.activateWindow()
 
     def open_workspace(self, path):
-        args = [sys.executable, "-B", "-m", "zhiyuan_rag.main", "--portable", "--workspace", path]
+        target = Path(path)
+        if self.workspace_manager is not None:
+            try:
+                if target.suffix.lower() in {".zyws", ".zip"}:
+                    profile = self.workspace_manager.import_package(target)
+                else:
+                    profile = self.workspace_manager.ensure_registered(target, name=target.stem)
+                self.switch_workspace(profile.id)
+                if self.workspace_hub is not None:
+                    self.workspace_hub.refresh_workspaces()
+                return
+            except Exception as exc:
+                QMessageBox.warning(self, "工作区切换失败", str(exc))
+                return
+        # Fallback if no workspace_manager (headless/ephemeral mode)
+        args = [sys.executable, "--portable", "--workspace", str(target)] if getattr(sys, "frozen", False) else [
+            sys.executable, "-B", "-m", "zhiyuan_rag.main", "--portable", "--workspace", str(target)
+        ]
         if self.config is not None:
             args += ["--config", str(self.config.user_path)]
         try:
@@ -446,8 +702,8 @@ class MainWindow(QMainWindow):
 
         QMessageBox.about(
             self, "关于知源",
-            f"知源 {resource.APP_VERSION}\n本地 RAG 知识库问答助手\n\n"
-            "检索、生成与引用定位全部在本机完成。\n"
+            f"知源 {resource.APP_VERSION}\n本地多工作区多模态 RAG 协作台\n\n"
+            "多项目工作区隔离、检索、视觉推理与引用定位全部在本机完成。\n"
             f"数据目录：{resource.app_data_dir()}",
         )
 
@@ -465,7 +721,7 @@ class MainWindow(QMainWindow):
 
     def refresh_campus_documents(self, index):
         page = self.pages.widget(index)
-        if page is self.checklist and not self.busy():
+        if page in (self.checklist, self.award) and page is not None and not self.busy():
             page.refresh_documents()
 
     def set_motion(self, settings, enabled):
@@ -489,6 +745,9 @@ class MainWindow(QMainWindow):
                     page.runner.stop()
             event.ignore()
         else:
+            if self.team_dialog is not None and self.team_dialog.node is not None:
+                self.team_dialog.node.close()
+                self.team_dialog.node = None
             event.accept()
 
     def check_close(self):

@@ -15,6 +15,7 @@ class ImportQueuePage(QWidget):
 
     def __init__(self, service, busy):
         super().__init__()
+        self.service = service
         self.queue = ImportQueue(service)
         self.busy = busy
         self.runner = TaskRunner(self)
@@ -40,6 +41,10 @@ class ImportQueuePage(QWidget):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
         layout.addWidget(self.table, 1)
+        self.refresh()
+
+    def reload_workspace(self):
+        self.queue = ImportQueue(self.service)
         self.refresh()
 
     def refresh(self):

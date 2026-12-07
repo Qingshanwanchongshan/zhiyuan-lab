@@ -6,7 +6,7 @@ whose ``active`` flag is true, so snapshots only need a revision manifest.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -239,7 +239,7 @@ class Database:
         if not terms or limit <= 0:
             return []
         expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in dict.fromkeys(terms))
-        with self.connect() as connection:
+        with closing(self.connect()) as connection:
             return connection.execute(
                 """SELECT c.id,c.chunk_key,c.text,bm25(chunks_fts) AS score
                    FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.rowid
@@ -327,7 +327,7 @@ class Database:
         )
 
     def schema_objects(self) -> list[str]:
-        with self.connect() as connection:
+        with closing(self.connect()) as connection:
             return [row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type IN ('table','view') "
                 "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'chunks_fts_%' ORDER BY name"

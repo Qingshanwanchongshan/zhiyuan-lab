@@ -59,12 +59,6 @@ class _ThreadingServer(socketserver.ThreadingTCPServer):
     def get_request(self):
         connection, address = super().get_request()
         connection.settimeout(30)
-        if self.tls_context is not None:
-            try:
-                connection = self.tls_context.wrap_socket(connection, server_side=True)
-            except Exception:
-                connection.close()
-                raise
         return connection, address
 
 
@@ -77,6 +71,21 @@ class RemoteNodeServer:
         owner = self
 
         class RequestHandler(socketserver.BaseRequestHandler):
+            def setup(self):
+                self.request.settimeout(owner.timeout)
+                if self.server.tls_context is not None:
+                    try:
+                        self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
+                    except Exception:
+                        self.request.close()
+                        raise
+
+            def finish(self):
+                try:
+                    self.request.close()
+                except OSError:
+                    pass
+
             def handle(self):
                 self.request.settimeout(owner.timeout)
                 while True:
@@ -181,21 +190,35 @@ class RemoteAdapter:
         return self.request({"operation": "ask", "question": question, "options": options})
 
 
+ALLOWED_REMOTE_OPTIONS = frozenset({"deep", "direct", "vector_only", "verify", "scope"})
+
+
+def _serialize_value(value):
+    if hasattr(value, "__dict__"):
+        return {k: _serialize_value(v) for k, v in value.__dict__.items()}
+    if isinstance(value, dict):
+        return {str(k): _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(v) for v in value]
+    return value
+
+
 def question_service_handler(service) -> Callable[[dict[str, Any]], Any]:
     """Adapt ``QuestionService.events`` to one serializable remote response."""
     def handle(payload):
         if payload.get("operation") != "ask" or not str(payload.get("question", "")).strip():
             raise ValueError("仅支持非空 ask 请求")
-        options = payload.get("options", {})
-        if options.get("agent"):
+        raw_options = payload.get("options", {})
+        if not isinstance(raw_options, dict):
+            raise ValueError("options 必须为对象")
+        if raw_options.get("agent"):
             raise ValueError("工具 Agent 仅在本地问答工作台可用")
+        unknown = set(raw_options) - ALLOWED_REMOTE_OPTIONS
+        if unknown:
+            raise ValueError(f"远程问答不支持的参数：{', '.join(sorted(unknown))}")
+        options = {key: raw_options[key] for key in ALLOWED_REMOTE_OPTIONS if key in raw_options}
         request_id = uuid4().hex
-        events = list(service.events(request_id, payload["question"], **options))
+        events = [_serialize_value(event) for event in service.events(request_id, payload["question"], **options)]
         final = events[-1] if events else {"type": "error", "text": "远程节点没有返回事件"}
-        citations = final.get("citations", {})
-        final = {**final, "citations": {
-            str(key): value.__dict__ if hasattr(value, "__dict__") else value
-            for key, value in citations.items()
-        }}
         return {"final": final, "events": events[:-1]}
     return handle

@@ -13,6 +13,7 @@ from uuid import uuid4
 from datetime import date
 
 from .ingest_service import PreparedDocument
+from .qa_service import final_answer
 from .workspace_store import _now
 
 
@@ -225,7 +226,11 @@ class DocumentTools:
                 response += delta
         finally:
             stream.close()
-        data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", response.strip()))
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", final_answer(response).strip())
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError("模型返回的清单格式无效，请重试") from exc
         items = data.get("items")
         if not isinstance(items, list) or not items:
             raise ValueError("文档中未提取到可保存的办理事项")
@@ -335,7 +340,11 @@ class DocumentTools:
                 answer += delta
         finally:
             stream.close()
-        data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip()))
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", final_answer(answer).strip())
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError("模型返回的冲突分析格式无效，请重试") from exc
         issues = data.get("issues")
         if not isinstance(issues, list):
             raise ValueError("模型返回的冲突分析结构无效，请重试")

@@ -3,19 +3,20 @@
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QSize
+from PySide6.QtCore import QSettings, Qt, QTimer, QSize, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextDocumentFragment
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QProgressBar, QPushButton, QToolButton,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QToolButton,
     QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from ..core.verifier import CITATION
 from ..infra.resource import resource_path
-from ..services.qa_service import Source, strip_block_notice
+from ..services.qa_service import Source, final_answer, strip_block_notice
 from .chat_chrome import PromptInput, RevealPanel, WelcomeCanvas, motion_enabled
 from .doc_viewer import DocViewer
+from .markdown_renderer import markdown_to_html, render_turn_header_html
 from .navigation_icons import navigation_icon
 from .trace_panel import TracePanel
 from .workers import TaskRunner
@@ -23,12 +24,13 @@ from .workers import TaskRunner
 DEMO_PATH = resource_path("ui", "demo_notice.md")
 DEMO_QUESTION = "报名截止日期是哪天？"
 DOCUMENT_FILTER = "文档与图片 (*.pdf *.docx *.md *.markdown *.txt *.png *.jpg *.jpeg *.webp *.bmp)"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+DOC_EXTS = {".pdf", ".docx", ".md", ".markdown", ".txt"}
 MARKDOWN_FLAGS = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub
                   | QTextDocument.MarkdownFeature.MarkdownNoHTML)
 ANSWER_STYLE = (
-    "p { line-height: 155%; margin-bottom: 14px; }"
-    "a { color: #5543c1; text-decoration: none; }"
-    "h1, h2, h3 { color: #282045; }"
+    "p { line-height: 155%; margin-bottom: 10px; }"
+    "a { color: #5543c1; text-decoration: none; font-weight: 600; }"
 )
 VISIBLE_HISTORY = 24
 
@@ -42,8 +44,11 @@ def panel_layout(panel):
 
 
 class ChatPage(QWidget):
+    memory_saved = Signal()
+
     def __init__(self, service):
         super().__init__()
+        self.setAcceptDrops(True)
         self.service = service
         self.request_id = None
         self.sources = {}
@@ -60,6 +65,10 @@ class ChatPage(QWidget):
         self.draft = ""
         self.displayed_question = ""
         self.displayed_answer = ""
+        self.displayed_markdown = ""
+        self._last_render_args = None
+        self._stream_prefix_html = ""
+        self._dark_theme = False
         self.session_turns = []
         self.history_sources = {}
         self.history_claims = {}
@@ -72,7 +81,6 @@ class ChatPage(QWidget):
         self.runner.idle.connect(self.on_idle)
         self.timer = QTimer(self, interval=40)
         self.timer.timeout.connect(self.flush)
-        self.timer.start()
 
         self.documents = QListWidget()
         self.documents.setAccessibleName("知识库文档")
@@ -123,6 +131,8 @@ class ChatPage(QWidget):
         self.question = PromptInput()
         self.question.setAccessibleName("问题")
         self.question.submitted.connect(self.ask)
+        self.question.image_pasted.connect(self.add_image_paths)
+        self.question.files_dropped.connect(self.handle_dropped_paths)
         self.question.textChanged.connect(self.update_controls)
         self.send = QPushButton("发送")
         self.send.setObjectName("primary")
@@ -137,7 +147,8 @@ class ChatPage(QWidget):
         self.verify_citations.setChecked(True)
         self.verify_citations.setToolTip("取消勾选后直接显示模型回答，深度问答仍会重排检索结果。")
         self.tool_agent = QCheckBox("工具 Agent")
-        self.tool_agent.setToolTip("按问题调用本地工具。勾选联网搜索后，Agent 也可以搜索允许的网站。")
+        self.tool_agent.setChecked(True)
+        self.tool_agent.setToolTip("默认开启：自动规划调用混合检索、表格统计、版本差异与记忆查询，并在「处理过程」实时展示步骤。")
         self.tool_agent.toggled.connect(self.update_controls)
         self.web_search = QCheckBox("联网搜索")
         self.web_search.setToolTip("开启后，问题会发送给你设置的搜索服务。")
@@ -199,6 +210,14 @@ class ChatPage(QWidget):
         self.new_session = QPushButton("新建会话")
         self.new_session.setObjectName("quiet")
         self.new_session.clicked.connect(self.create_session)
+        self.rename_session_btn = QPushButton("重命名")
+        self.rename_session_btn.setObjectName("quiet")
+        self.rename_session_btn.setToolTip("重命名当前会话")
+        self.rename_session_btn.clicked.connect(self.rename_current_session)
+        self.export_session_btn = QPushButton("导出会话")
+        self.export_session_btn.setObjectName("quiet")
+        self.export_session_btn.setToolTip("导出当前会话全部轮次为带引用的 Markdown")
+        self.export_session_btn.clicked.connect(self.export_full_session)
         self.turn_list = QComboBox()
         self.turn_list.setAccessibleName("会话问答记录")
         self.turn_list.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -213,8 +232,10 @@ class ChatPage(QWidget):
         if self.workspace:
             history_controls = QHBoxLayout()
             history_controls.addWidget(self.show_library)
-            self.sessions.setMaximumWidth(260)
+            self.sessions.setMaximumWidth(240)
             history_controls.addWidget(self.sessions, 1)
+            history_controls.addWidget(self.rename_session_btn)
+            history_controls.addWidget(self.export_session_btn)
             history_controls.addStretch()
             history_controls.addWidget(self.history_button)
             history_controls.addWidget(self.show_original)
@@ -290,9 +311,12 @@ class ChatPage(QWidget):
         self.copy_answer.clicked.connect(lambda: QApplication.clipboard().setText(self.displayed_answer))
         self.export_answer = QPushButton("导出", objectName="quiet")
         self.export_answer.clicked.connect(self.save_answer)
+        self.pin_memory_button = QPushButton("沉淀记忆", objectName="quiet")
+        self.pin_memory_button.setToolTip("将本轮高质量问答保存为工作区长期记忆，可选沉淀入知识库")
+        self.pin_memory_button.clicked.connect(self.pin_answer_to_memory)
         self.feedback_button = QPushButton("反馈", objectName="quiet")
         self.feedback_button.clicked.connect(self.give_feedback)
-        for button in (self.copy_answer, self.export_answer, self.feedback_button):
+        for button in (self.copy_answer, self.export_answer, self.pin_memory_button, self.feedback_button):
             button.hide()
             status_row.addWidget(button)
         center_layout.addLayout(status_row)
@@ -401,6 +425,85 @@ class ChatPage(QWidget):
         self.stop.setEnabled(True)
         self.response_session = session
         self.request_id = self.runner.start(job)
+        if not self.timer.isActive():
+            self.timer.start()
+        self.update_controls()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.handle_dropped_paths(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def handle_dropped_paths(self, paths):
+        if self.other_busy() or self.runner.thread is not None or self.closing:
+            self.status.setText("请等待当前任务结束后再拖入文件")
+            return
+        docs, imgs = [], []
+        for raw in paths:
+            p = Path(raw)
+            if p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if child.is_file() and child.suffix.lower() in (DOC_EXTS | IMAGE_EXTS):
+                        docs.append(str(child))
+            elif p.is_file():
+                ext = p.suffix.lower()
+                if ext in IMAGE_EXTS:
+                    imgs.append(str(p))
+                elif ext in DOC_EXTS:
+                    docs.append(str(p))
+        if imgs and not docs:
+            self.add_image_paths(imgs)
+            self.status.setText(f"已拖入 {len(imgs)} 张图片作为提问附件（可直接提问）")
+        elif docs:
+            self.queue_import(docs + imgs)
+
+    def add_image_paths(self, paths):
+        if isinstance(paths, str):
+            paths = [paths]
+        if not paths:
+            return
+        from ..services.visual_documents import store_attachment
+
+        try:
+            root = self.workspace.path.parent if self.workspace else Path.cwd() / "data"
+            self.images.extend(str(store_attachment(path, root / "attachments")) for path in paths)
+            self.images = list(dict.fromkeys(self.images))
+            self.image_hint.setText(f"已添加 {len(self.images)} 张图片")
+            self.refresh_thumbnails()
+            self.update_controls()
+        except Exception as exc:
+            QMessageBox.warning(self, "图片读取失败", str(exc))
+
+    def reload_workspace(self):
+        """Reload documents and sessions after an in-process workspace hot-switch."""
+        self.workspace = self.service.workspace
+        self.scope = None
+        self.scope_button.hide()
+        self.session_drafts.clear()
+        self.input_session = None
+        self.reset_images()
+        self.sources.clear()
+        self.running_sources.clear()
+        self.blocked_claims.clear()
+        self.viewer.clear_source()
+        self.references.clear()
+        self.refresh_documents()
+        if self.workspace:
+            self.load_sessions()
+            if self.sessions.count() == 0:
+                self.create_session()
+            else:
+                self.switch_session()
         self.update_controls()
 
     def import_files(self):
@@ -524,17 +627,7 @@ class ChatPage(QWidget):
     def attach_images(self):
         files, _ = QFileDialog.getOpenFileNames(self, "添加提问图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
         if files:
-            from ..services.visual_documents import store_attachment
-
-            try:
-                root = self.workspace.path.parent if self.workspace else Path.cwd() / "data"
-                self.images.extend(str(store_attachment(path, root / "attachments")) for path in files)
-                self.images = list(dict.fromkeys(self.images))
-                self.image_hint.setText(f"已添加 {len(self.images)} 张图片")
-                self.refresh_thumbnails()
-                self.update_controls()
-            except Exception as exc:
-                QMessageBox.warning(self, "图片读取失败", str(exc))
+            self.add_image_paths(files)
 
     def reset_images(self):
         self.images.clear()
@@ -602,16 +695,16 @@ class ChatPage(QWidget):
             self.status.setText("请等待其他知识库任务结束")
             return
         if agent and self.images:
-            self.status.setText("请移除图片以使用工具 Agent，或取消勾选后进行图文问答。")
-            return
+            # 附带图片时自动切换为多模态视觉问答，不阻断用户操作
+            agent = False
         web = None
         if self.web_search.isChecked():
             if self.images:
-                self.status.setText("请关闭联网搜索后发送图片，或移除图片后搜索网页。")
-                return
-            if not self.web_options[0] and not self.configure_web_search():
-                return
-            web = self.web_options
+                web = None
+            else:
+                if not self.web_options[0] and not self.configure_web_search():
+                    return
+                web = self.web_options
         deep = self.mode.currentIndex() == 1
         verify = self.verify_citations.isChecked()
         scope = self.scope
@@ -747,7 +840,78 @@ class ChatPage(QWidget):
 
     def on_idle(self):
         self.stop.setEnabled(False)
+        if not self.pending and self.timer.isActive():
+            self.timer.stop()
         self.update_controls()
+
+    def rename_current_session(self):
+        session_id = self.sessions.currentData()
+        if not self.workspace or not session_id:
+            return
+        title, ok = QInputDialog.getText(self, "重命名会话", "新会话名称：", text=self.sessions.currentText())
+        if ok and title.strip():
+            try:
+                self.workspace.rename_session(session_id, title.strip())
+                self.load_sessions(session_id)
+                self.status.setText("会话名称已更新")
+            except Exception as exc:
+                QMessageBox.warning(self, "重命名失败", str(exc))
+
+    def export_full_session(self):
+        session_id = self.sessions.currentData()
+        if not self.workspace or not session_id:
+            return
+        turns = self.workspace.turns(session_id)
+        if not turns:
+            self.status.setText("当前会话暂无可导出的问答记录")
+            return
+        title = self.sessions.currentText() or "知源会话"
+        path, _ = QFileDialog.getSaveFileName(self, "导出整段会话", f"{title}.md", "Markdown (*.md)")
+        if not path:
+            return
+        lines = [f"# 会话记录 · {title}", ""]
+        for idx, turn in enumerate(turns, 1):
+            lines.append(f"## 第 {idx} 轮 · {turn['question']}")
+            lines.append("")
+            lines.append(turn["answer"] or "（无正文）")
+            lines.append("")
+            cits = turn.get("citations") or {}
+            if cits:
+                lines.append("**引用出处：**")
+                for num, src in cits.items():
+                    snippet = src.get("text", "")[src.get("start", 0):src.get("end", 0)].strip().replace("\n", " ")[:180]
+                    lines.append(f"- [{num}] 《{src.get('title', '')}》：{snippet}")
+                lines.append("")
+        try:
+            Path(path).write_text("\n".join(lines), encoding="utf-8")
+            self.status.setText(f"已导出整段会话（共 {len(turns)} 轮）")
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+
+    def pin_answer_to_memory(self):
+        if not self.workspace or not self.displayed_answer.strip():
+            return
+        from ..services.workspace_memory import WorkspaceMemoryStore
+
+        default_title = " ".join((self.displayed_question or "问答沉淀").split())[:50]
+        title, ok = QInputDialog.getText(self, "沉淀为工作区记忆", "记忆标题：", text=default_title)
+        if not ok or not title.strip():
+            return
+        turn = self.turn_list.currentData()
+        content = f"问题：{self.displayed_question}\n\n结论：{self.displayed_answer}"
+        try:
+            store = WorkspaceMemoryStore(self.workspace)
+            store.add(
+                title.strip(),
+                content,
+                kind="qa_pin",
+                source_turn_id=turn["id"] if isinstance(turn, dict) else "",
+                pinned=True,
+            )
+            self.memory_saved.emit()
+            self.status.setText("已沉淀为置顶工作区记忆（自动注入本工作区上下文）")
+        except Exception as exc:
+            QMessageBox.warning(self, "沉淀失败", str(exc))
 
     def save_answer(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出回答", "知源回答.txt", "文本 (*.txt)")
@@ -807,6 +971,7 @@ class ChatPage(QWidget):
         has_answer = idle and self.body.currentWidget() is self.answer and bool(self.displayed_answer.strip())
         self.copy_answer.setVisible(has_answer)
         self.export_answer.setVisible(has_answer)
+        self.pin_memory_button.setVisible(has_answer and bool(self.workspace))
         self.feedback_button.setVisible(has_answer and bool(self.workspace))
         self.import_button.setEnabled(idle)
         self.demo_button.setEnabled(idle and not any(
@@ -822,13 +987,21 @@ class ChatPage(QWidget):
     def flush(self):
         if not self.pending:
             return
+        self.pending.clear()
         scroll = self.answer.verticalScrollBar()
         position = scroll.value()
-        follow = position >= scroll.maximum() - 12
-        cursor = QTextCursor(self.answer.document())
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText("".join(self.pending))
-        self.pending.clear()
+        follow = position >= scroll.maximum() - 24
+        visible_draft = final_answer(self.draft)
+        if not visible_draft and "<think>" in self.draft:
+            body_html = "<p style='color:#7d7494; font-size:13px;'>正在整理文档脉络与回答结构…</p>"
+        else:
+            body_html = markdown_to_html(
+                visible_draft,
+                dark=self._dark_theme,
+                linkable=self.running_sources,
+                citation_prefix="cite:",
+            )
+        self.answer.setHtml(self._stream_prefix_html + body_html)
         scroll.setValue(scroll.maximum() if follow else position)
 
     def update_jump_latest(self, *_args):
@@ -874,8 +1047,10 @@ class ChatPage(QWidget):
             self.trace.update_stage(event)
         elif kind == "tool":
             self.show_tool_step(event)
-            if event["status"] == "running":
-                self.status.setText(event["text"])
+            if not self.trace_button.isChecked():
+                self.trace_button.setChecked(True)
+            if event["status"] in {"running", "complete", "fallback"}:
+                self.status.setText(f"Agent · {event['text']}")
         elif kind == "verification" and self.runner.cancelled and not self.runner.cancelled.is_set():
             self.status.setText(f'正在核验引用 · 第 {event["attempt"] + 1} 次')
             result = "证据支持" if event["status"] == "supported" else event.get("reason", "证据不足")
@@ -942,64 +1117,77 @@ class ChatPage(QWidget):
             item.setToolTip(item.text())
         self.references.setFixedHeight(min(125, max(45, 12 + 40 * self.references.count())))
 
+    def set_dark_theme(self, dark: bool):
+        self._dark_theme = bool(dark)
+        if self._last_render_args is not None and self.body.currentWidget() is self.answer:
+            text, status, citations, provided_sources, blocked_claims, before = self._last_render_args
+            self.render_answer(
+                text, status, citations, provided_sources,
+                blocked_claims=blocked_claims, before=before,
+            )
+
     @staticmethod
-    def markdown_document(text):
+    def markdown_document(text, *, dark=False, linkable=None, citation_prefix="cite:",
+                          unverified=False, blocked_count=0, review_link="qa-review:blocked"):
         document = QTextDocument()
         document.setDefaultStyleSheet(ANSWER_STYLE)
-        document.setMarkdown(text, MARKDOWN_FLAGS)
+        document.setHtml(markdown_to_html(
+            text,
+            dark=dark,
+            linkable=linkable,
+            citation_prefix=citation_prefix,
+            unverified=unverified,
+            blocked_count=blocked_count,
+            review_link=review_link,
+        ))
         return document
 
-    @staticmethod
-    def add_turn_heading(cursor, question):
-        user_block = QTextBlockFormat()
-        user_block.setAlignment(Qt.AlignmentFlag.AlignRight)
-        user_block.setLeftMargin(36)
-        user_block.setTopMargin(24)
-        user_block.setBottomMargin(12)
-        user_text = QTextCharFormat()
-        user_text.setForeground(QColor("#37275f"))
-        user_text.setFontWeight(600)
-        cursor.insertBlock(user_block, user_text)
-        cursor.insertText(question, user_text)
-        assistant_block = QTextBlockFormat()
-        assistant_block.setTopMargin(6)
-        assistant_block.setBottomMargin(8)
-        assistant_text = QTextCharFormat()
-        assistant_text.setForeground(QColor("#655784"))
-        assistant_text.setFontWeight(600)
-        cursor.insertBlock(assistant_block, assistant_text)
-        cursor.insertText("知源", assistant_text)
-        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
-
-    def start_transcript(self, question, draft="", *, before=None):
-        self.displayed_question = question
-        self.displayed_answer = ""
-        self.answer.clear()
+    def _transcript_prefix_html(self, question, *, before=None, badge=""):
         self.history_sources.clear()
         self.history_claims.clear()
-        cursor = QTextCursor(self.answer.document())
+        parts = []
         history = self.session_turns
         if before is not None:
             end = next((index for index, turn in enumerate(history) if turn["id"] == before), len(history))
             history = history[:end]
         if len(history) > VISIBLE_HISTORY:
-            cursor.insertText("已显示最近的对话。可从「历史记录」定位更早的问答。")
+            parts.append(
+                "<p style='color:#7d7494; font-size:12px; text-align:center; margin:4px 0 10px 0;'>"
+                "已显示最近的对话，可从「历史记录」定位更早的问答。</p>"
+            )
         for index, turn in enumerate(history[-VISIBLE_HISTORY:]):
             unverified = turn["status"] == "unverified"
             linked = turn["provided_sources"] if unverified else turn["citations"]
             numbered = {int(number): Source(**source) for number, source in linked.items()}
             self.history_sources[index] = numbered
             self.history_claims[index] = turn["blocked_claims"]
-            self.add_turn_heading(cursor, turn["question"])
-            markdown = self.answer_markdown(
-                turn["answer"], turn["status"], numbered, turn["blocked_claims"],
-                citation_prefix=f"cite-history:{index}/", review_link=f"qa-history-review:{index}",
-            )
-            document = self.markdown_document(markdown)
-            cursor.insertFragment(QTextDocumentFragment(document))
-        self.add_turn_heading(cursor, question)
+            parts.append(render_turn_header_html(turn["question"], dark=self._dark_theme))
+            body_text = strip_block_notice(turn["answer"])
+            if turn["blocked_claims"] and turn["status"] == "no_evidence":
+                body_text = ""
+            parts.append(markdown_to_html(
+                body_text,
+                dark=self._dark_theme,
+                linkable=numbered,
+                citation_prefix=f"cite-history:{index}/",
+                unverified=unverified,
+                blocked_count=len(turn["blocked_claims"]),
+                review_link=f"qa-history-review:{index}",
+            ))
+        parts.append(render_turn_header_html(question, badge=badge, dark=self._dark_theme))
+        return "".join(parts)
+
+    def start_transcript(self, question, draft="", *, before=None):
+        self.displayed_question = question
+        self.displayed_answer = ""
+        self.displayed_markdown = ""
+        prefix = self._transcript_prefix_html(question, before=before)
+        self._stream_prefix_html = prefix
         if draft:
-            cursor.insertText(draft)
+            prefix += markdown_to_html(final_answer(draft), dark=self._dark_theme, linkable=self.running_sources)
+        self.answer.setHtml(prefix)
+        cursor = QTextCursor(self.answer.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
         self.answer.verticalScrollBar().setValue(self.answer.verticalScrollBar().maximum())
         return cursor
 
@@ -1020,14 +1208,33 @@ class ChatPage(QWidget):
         follow = position >= scroll.maximum() - 12
         self.pending.clear()
         self.blocked_claims = list(blocked_claims)
+        self._last_render_args = (text, status, dict(citations or {}), dict(provided_sources or {}), list(blocked_claims), before)
         unverified = status == "unverified"
         self.show_sources(provided_sources or {}, citations, unverified=unverified)
         linkable = self.sources if unverified else self.confirmed_sources
-        markdown = self.answer_markdown(text, status, linkable, self.blocked_claims)
-        document = self.markdown_document(markdown)
-        cursor = self.start_transcript(self.displayed_question, before=before)
-        cursor.insertFragment(QTextDocumentFragment(document))
-        self.displayed_answer = document.toPlainText()
+        clean_text = strip_block_notice(text)
+        if self.blocked_claims and status == "no_evidence":
+            clean_text = ""
+        badge = {
+            "ok": "已核验引用",
+            "excerpt": "原文摘录",
+            "unverified": "未核验",
+        }.get(status, "")
+        prefix = self._transcript_prefix_html(self.displayed_question, before=before, badge=badge)
+        answer_html = markdown_to_html(
+            clean_text,
+            dark=self._dark_theme,
+            linkable=linkable,
+            citation_prefix="cite:",
+            unverified=unverified,
+            blocked_count=len(self.blocked_claims),
+            review_link="qa-review:blocked",
+        )
+        self.answer.setHtml(prefix + answer_html)
+        self.displayed_markdown = clean_text
+        temp_doc = QTextDocument()
+        temp_doc.setHtml(answer_html)
+        self.displayed_answer = temp_doc.toPlainText()
         scroll.setValue(scroll.maximum() if follow else position)
         self.status.setText({
             "ok": "已完成", "excerpt": "原文摘录", "no_evidence": "依据不足",

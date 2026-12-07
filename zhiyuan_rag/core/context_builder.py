@@ -10,10 +10,12 @@ SYSTEM = (
 
 # Keep SYSTEM available for reproducing older training and evaluation runs.
 CITATION_FORMAT = (
-    "正文一行只写一条可由资料支持的事实。每行事实以实际存在的半角方括号编号结尾。"
-    "例如资料 [2] 明确写了预约时间时，写成：预约时间为周二上午。 [2]"
-    "逐条引用。即使连续几条来自同一份资料，也在每条末尾重复编号。"
-    "省略标题、引用汇总和无依据的推断。说明资料未提供的信息时，不给缺失说明编造引用。"
+    "请以专业、规范、清晰的中文知识库助手风格作答，严格遵守以下要求：\n"
+    "1. 结构清晰：先给出明确直接的核心结论，再按主题或维度使用规范的 Markdown 层级标题（如 ### ）和项目列表分点展开。\n"
+    "2. 表格规范：当涉及多等级划分、加分标准、对比清单、多条目明细或时间节点时，优先使用标准的 Markdown 表格（包含表头、分隔行 | --- |，各行列数严格一致，表格前后各空一行）。\n"
+    "3. 通盘核对：完整审阅全部编号资料（包括不同页码的续表和相邻段落）后再下结论；被问及「是否只有……」「还有哪些」「列出全部」时，须全面盘点所有已提供资料。\n"
+    "4. 严谨引用：每条核心事实或表格数据行末尾标注实际存在的半角方括号编号，例如：预约时间为周二上午。[2]（直接写 [2]，不要写「见 [2]」或全角括号，也不要使用杂乱的表情符号）。\n"
+    "5. 诚实边界：若资料中未提及所问细节，请明确说明「资料未提供……」，不要编造内容或引用，并简要汇总资料中已明确给出的相关内容。"
 )
 ANSWER_SYSTEM = f"{SYSTEM}\n{CITATION_FORMAT}"
 
@@ -43,7 +45,10 @@ class BudgetContextBuilder:
         self.chunks = chunks
         self.count_tokens = count_tokens
 
-    def build(self, hits, budget, history=None, *, question=None, preferred=(), system_prompt=ANSWER_SYSTEM):
+    def build(
+        self, hits, budget, history=None, *, question=None, preferred=(),
+        system_prompt=ANSWER_SYSTEM, preserve_order=False, chunk_headers=None,
+    ):
         messages = [{"role": "system", "content": system_prompt}, *(history or [])]
         prefix = f"问题：{question}\n\n资料：\n" if question is not None else ""
 
@@ -59,9 +64,13 @@ class BudgetContextBuilder:
             excerpt = parent or child
             candidates.setdefault(excerpt.chunk_id, (child, excerpt, hit))
 
+        def format_chunk(chunk):
+            header = chunk_headers.get(chunk.chunk_id, "") if chunk_headers else ""
+            return f"{header}\n{chunk.text}" if header else chunk.text
+
         def evidence(entries):
             return "\n\n".join(
-                f"[{number}]\n{entry[1].text}"
+                f"[{number}]\n{format_chunk(entry[1])}"
                 for number, entry in enumerate(entries, 1)
             )
 
@@ -69,7 +78,7 @@ class BudgetContextBuilder:
         for position, (key, entry) in enumerate(candidates.items(), 1):
             hit = entry[2]
             value = hit.detail.get("rrf_score", hit.score)
-            weight = self.count_tokens(f"[{position}]\n{entry[1].text}\n\n") + 2
+            weight = self.count_tokens(f"[{position}]\n{format_chunk(entry[1])}\n\n") + 2
             items.append((key, weight, max(value, 0.00001)))
         capacity = budget - cost(messages) - self.count_tokens(prefix) - 8
         priority = []
@@ -77,16 +86,32 @@ class BudgetContextBuilder:
             if key in preferred and weight <= capacity:
                 priority.append(key)
                 capacity -= weight
-        keys = set(choose_evidence([item for item in items if item[0] not in priority], capacity))
-        entries = [candidates[key] for key in priority]
-        entries.extend(entry for key, entry in candidates.items() if key in keys)
+        if preserve_order:
+            keys = set()
+            for key, weight, _ in items:
+                if key in priority:
+                    continue
+                if weight <= capacity:
+                    keys.add(key)
+                    capacity -= weight
+            selected_keys = set(priority) | keys
+            entries = [entry for key, entry in candidates.items() if key in selected_keys]
+        else:
+            keys = set(choose_evidence([item for item in items if item[0] not in priority], capacity))
+            entries = [candidates[key] for key in priority]
+            entries.extend(entry for key, entry in candidates.items() if key in keys)
         if not entries and candidates:
             for child, _, hit in candidates.values():
                 if cost(messages + [{"role": "user", "content": prefix + evidence([(child, child, hit)])}]) <= budget:
                     entries = [(child, child, hit)]
                     break
+        suffix = (
+            "\n\n（请严格依据以上编号资料作答，采用规范 Markdown 标题与表格排版，"
+            "每条事实与每个表格数据行末尾务必标注对应资料编号如 [1]。）"
+            if question is not None and system_prompt != SYSTEM else ""
+        )
         while entries:
-            bundle = messages + [{"role": "user", "content": prefix + evidence(entries)}]
+            bundle = messages + [{"role": "user", "content": prefix + evidence(entries) + suffix}]
             used = cost(bundle)
             if used <= budget:
                 return PromptBundle(

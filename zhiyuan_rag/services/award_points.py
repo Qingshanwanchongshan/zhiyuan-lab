@@ -3,12 +3,14 @@
 import base64
 from decimal import Decimal, localcontext
 import json
+from pathlib import Path
 import re
 import unicodedata
 
 from ..core.parser import DocumentParser
 from ..core.vision_backend import image_content
 from .campus_checklist import block_source
+from .document_tools import csv_text
 from .qa_service import final_answer
 
 
@@ -37,6 +39,7 @@ CERTIFICATE_PROMPT = (
 )
 ANY = {"不限", "通用", "所有", "全部", "均可"}
 FIXED_RULE = re.compile(
+    r"(?:(?:\d+[.、）)]|[-*•])\s*)?"
     r"(?P<level>国家级|全国级|省级|市级|校级|院级)(?:竞赛|比赛)?\s*"
     r"(?P<award>特等奖|一等奖|二等奖|三等奖|优秀奖)\s*[，,]?\s*(?:可|予以|给予)?加\s*"
     r"(?P<points>\d+(?:\.\d+)?)\s*分[。.]?"
@@ -69,6 +72,7 @@ def _columns(pairs, aliases):
 
 
 def recognize_certificate(path, cancelled, *, text_backend=None):
+    path = Path(path)
     if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
         raise ValueError("请选择 PNG、JPEG 或 WebP 证书截图")
     if not getattr(text_backend, "supports_images", False):
@@ -87,7 +91,9 @@ def recognize_certificate(path, cancelled, *, text_backend=None):
                 return None
             parts.append(part)
     finally:
-        stream.close()
+        close = getattr(stream, "close", None)
+        if close:
+            close()
     if cancelled.is_set():
         return None
     raw = final_answer("".join(parts))
@@ -214,3 +220,126 @@ def calculate_award(service, doc_id, fields, base_input):
         return "找到多条适用规则，分值或公式不同。请点击并核对各条原文。", [item[2] for item in candidates]
     value, formula, _ = candidates[0]
     return f"加分 {_fmt(value)} 分\n{formula}", [item[2] for item in candidates]
+
+
+def calculate_batch_awards(
+    service,
+    doc_id: str,
+    entries: list[dict],
+    *,
+    dedupe_by: str | None = None,
+    max_cap: str | Decimal | None = None,
+) -> dict:
+    """Batch-score multiple award/voucher entries with optional take-highest dedupe and cap."""
+    service.sync_workspace()
+    if doc_id not in service.store.documents:
+        raise ValueError("请选择已入库的加分/核算制度")
+    cap_val: Decimal | None = None
+    if max_cap is not None and str(max_cap).strip():
+        cap_val = max_cap if isinstance(max_cap, Decimal) else _value(str(max_cap))
+
+    rows = []
+    all_sources = []
+    for index, entry in enumerate(entries, 1):
+        fields = dict(entry.get("fields") or {})
+        base = str(entry.get("base") or "").strip()
+        label = str(entry.get("label") or fields.get("赛事名称") or f"条目 #{index}").strip()
+        text, sources = calculate_award(service, doc_id, fields, base)
+        score_match = re.match(r"^加分\s+(\d+(?:\.\d+)?)\s*分\n(.*)$", text, flags=re.S)
+        if score_match:
+            score_dec = Decimal(score_match[1])
+            formula = score_match[2].strip()
+            status = "counted"
+            reason = formula
+        else:
+            score_dec = None
+            formula = ""
+            status = "unresolved"
+            reason = text
+        rows.append({
+            "index": index,
+            "label": label,
+            "fields": fields,
+            "score": score_dec,
+            "formula": formula,
+            "status": status,
+            "reason": reason,
+            "sources": sources,
+        })
+        all_sources.extend(sources)
+
+    if dedupe_by:
+        groups: dict[str, list[dict]] = {}
+        for row in rows:
+            if row["status"] != "counted" or row["score"] is None:
+                continue
+            key_val = _normal(str(row["fields"].get(dedupe_by, "")))
+            if not key_val:
+                continue
+            groups.setdefault(key_val, []).append(row)
+        for group_rows in groups.values():
+            if len(group_rows) <= 1:
+                continue
+            winner = max(group_rows, key=lambda r: r["score"])
+            for row in group_rows:
+                if row is not winner:
+                    row["status"] = "suppressed"
+                    row["reason"] = f"同「{dedupe_by}」取最高分（保留「{winner['label']}」{_fmt(winner['score'])} 分）"
+
+    raw_total = sum((r["score"] for r in rows if r["status"] == "counted" and r["score"] is not None), Decimal(0))
+    capped = cap_val is not None and raw_total > cap_val
+    final_total = cap_val if capped else raw_total
+    return {
+        "policy": service.store.documents[doc_id].title,
+        "entries": rows,
+        "raw_total": raw_total,
+        "final_total": final_total,
+        "cap": cap_val,
+        "capped": capped,
+        "dedupe_by": dedupe_by or "",
+        "sources": all_sources,
+    }
+
+
+def format_batch_report(result: dict, *, fmt: str = "markdown") -> str:
+    """Export batch award calculation results as Markdown or CSV with policy citations."""
+    status_names = {"counted": "计入总分", "suppressed": "同项取高未累加", "unresolved": "待人工复核"}
+    if fmt == "csv":
+        table = [["序号", "项目", "级别", "奖项", "状态", "核算分值", "公式/说明", "制度出处"]]
+        for row in result["entries"]:
+            src = "；".join(
+                f"{s.title}({s.row_label or (f'P{s.page}' if s.page else '正文')})"
+                for s in row["sources"][:2]
+            )
+            table.append([
+                row["index"],
+                row["label"],
+                row["fields"].get("赛事级别", ""),
+                row["fields"].get("奖项", ""),
+                status_names.get(row["status"], row["status"]),
+                _fmt(row["score"]) if row["score"] is not None else "",
+                row["reason"],
+                src,
+            ])
+        table.append(["汇总", result["policy"], "", "", "封顶生效" if result["capped"] else "合计",
+                      _fmt(result["final_total"]),
+                      f"原始合计 {_fmt(result['raw_total'])} 分" + (f"，上限 {_fmt(result['cap'])} 分" if result["cap"] is not None else ""), ""])
+        return csv_text(table)
+
+    lines = [
+        f"# 规则批量核算报告 · {result['policy']}",
+        "",
+        f"- **最终得分**：**{_fmt(result['final_total'])} 分**"
+        + (f"（原始合计 {_fmt(result['raw_total'])} 分，按上限 {_fmt(result['cap'])} 分封顶）" if result["capped"] else ""),
+    ]
+    if result["dedupe_by"]:
+        lines.append(f"- **去重策略**：同「{result['dedupe_by']}」取最高分，不重复累加")
+    lines.extend(["", "| 序号 | 项目 | 级别 | 奖项 | 状态 | 分值 | 公式/说明 |", "| --- | --- | --- | --- | --- | --- | --- |"])
+    for row in result["entries"]:
+        score_str = f"{_fmt(row['score'])} 分" if row["score"] is not None else "-"
+        lines.append(
+            f"| {row['index']} | {row['label']} | {row['fields'].get('赛事级别', '')} | "
+            f"{row['fields'].get('奖项', '')} | {status_names.get(row['status'], row['status'])} | "
+            f"{score_str} | {row['reason'].replace('|', '/')} |"
+        )
+    return "\n".join(lines) + "\n"

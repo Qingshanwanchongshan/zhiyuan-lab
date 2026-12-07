@@ -1,8 +1,19 @@
 QWidget { font-size: 13px; color: #29233d; }
-QMainWindow, QWidget#workspace, QWidget#mainContent { background: #f9f8fc; }
+QMainWindow, QDialog, QMessageBox, QWidget#workspace, QWidget#mainContent { background: #f9f8fc; color: #29233d; }
+QDialog QLabel, QMessageBox QLabel { color: #29233d; background: transparent; }
+QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
+QHeaderView::section {
+    background: #f3effb; color: #362952; font-weight: 600;
+    border: none; border-bottom: 1px solid #e2dbee; border-right: 1px solid #ece7f4;
+    padding: 7px 10px;
+}
+QTableCornerButton::section { background: #f3effb; border: none; border-bottom: 1px solid #e2dbee; }
+QTableWidget { gridline-color: #efebf6; alternate-background-color: #faf8fe; }
 QWidget#sidebar { background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #f3f0fb,stop:1 #ece8f6); border-right: 1px solid #e2dbee; }
 QLabel#brand { color: #322557; font-size: 25px; font-weight: 700; }
 QLabel#brandMark { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #5037b5,stop:1 #8666e1); color: white; border-radius: 13px; font-size: 21px; font-weight: 700; }
+QComboBox#workspaceSwitcherCombo { background: white; border: 1px solid #d7cde8; border-radius: 9px; padding: 6px 10px; font-weight: 600; color: #36255c; }
+QComboBox#workspaceSwitcherCombo:hover { border-color: #8f72d9; }
 QLabel#navLabel { color: #787183; font-size: 11px; padding: 0 9px; }
 QLabel#pageTitle { font-size: 23px; font-weight: 700; color: #29213d; }
 QLabel#modelStatus { background: #f4eefc; color: #3b1e66; border: 1px solid #e8dff5; border-radius: 14px; padding: 7px 14px; font-size: 12px; }

@@ -100,13 +100,11 @@ def run_stability(ask_factory: Callable[[str], Callable[[], Iterable[dict]]], qu
                 result = _drain(ask_factory(question))
             except Exception as exc:  # 单次失败不能中断压测
                 LOGGER.exception("第 %s 轮问答失败", turns + 1)
-                result = {"status": "error", "citations": 0, "chars": 0}
-                failures += 1
-                result["error"] = str(exc)
+                result = {"status": "error", "citations": 0, "chars": 0, "error": str(exc)}
             elapsed_ms = (clock() - begin) * 1000
             turns += 1
             statuses[result["status"]] = statuses.get(result["status"], 0) + 1
-            if result["status"] == "error":
+            if result["status"] in {"error", "failed"}:
                 failures += 1
             metrics.observe("qa.total_ms", elapsed_ms)
             metrics.increment(f"qa.status.{result['status']}")

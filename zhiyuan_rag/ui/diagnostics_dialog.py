@@ -28,8 +28,8 @@ FIELDS = (
     ("retrieval.score_threshold", "融合分下限", "float", 0.0, 1.0, 3),
     ("retrieval.deep", "默认启用深度模式（精排 + MMR）", "bool", 0, 0, 0),
     ("generation.temperature", "生成温度", "float", 0.0, 1.5, 2),
-    ("generation.max_tokens", "单次最大生成 token", "int", 64, 2048, 0),
-    ("context.budget", "上下文 token 预算", "int", 512, 4096, 0),
+    ("generation.max_tokens", "单次最大生成 token", "int", 64, 4096, 0),
+    ("context.budget", "上下文 token 预算", "int", 512, 24576, 0),
     ("log.level", "日志级别", "enum", 0, 0, 0),
 )
 LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"]
@@ -314,9 +314,11 @@ class DiagnosticsDialog(QDialog):
         self.refresh()
 
     def refresh(self):
+        model_path = self.config.get("model.path") if self.config is not None else None
+        config_path = self.config.user_path if self.config is not None else None
+        portable = self.config.get("app.portable", False) if self.config is not None else False
         report = resource.describe_environment(
-            self.config.get("model.path"), config_path=self.config.user_path,
-            portable=self.config.get("app.portable", False),
+            model_path, config_path=config_path, portable=portable,
         ).as_dict()
         lines = [
             f"生成时间：{datetime.now().astimezone().isoformat(timespec='seconds')}",
@@ -335,8 +337,11 @@ class DiagnosticsDialog(QDialog):
         ]
         if report["model"]["candidates"]:
             lines.extend(f"  候选：{path}" for path in report["model"]["candidates"][:5])
-        lines.extend(["", f"配置：{self.config.snapshot.summary()}"])
-        lines.extend(f"  - {issue}" for issue in self.config.snapshot.issues)
+        if self.config is not None:
+            lines.extend(["", f"配置：{self.config.snapshot.summary()}"])
+            lines.extend(f"  - {issue}" for issue in self.config.snapshot.issues)
+        else:
+            lines.extend(["", "配置：未注入配置管理器（使用运行时默认）"])
         if logmod.current_paths():
             lines.append("\n日志文件：")
             for item in logmod.describe()["files"]:

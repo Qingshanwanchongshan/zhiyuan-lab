@@ -1,7 +1,7 @@
 """Grounded checklists stored in the active SQLite workspace."""
 
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import re
 from uuid import uuid4
@@ -9,6 +9,10 @@ from uuid import uuid4
 from ..core.interfaces import Block
 from ..core.splitter import estimate_tokens
 from .qa_service import Source, final_answer
+
+DEADLINE_PATTERN = re.compile(
+    r"(?:(\d{4})\s*[年./-]\s*)?(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?"
+)
 
 
 CATEGORIES = {"条件", "材料", "步骤", "截止日期"}
@@ -106,9 +110,21 @@ class CampusChecklist:
             db.execute("""CREATE TABLE IF NOT EXISTS campus_checklists (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL,
                 profile TEXT NOT NULL, items TEXT NOT NULL,
-                review_required INTEGER NOT NULL DEFAULT 0)""")
-            if not any(column["name"] == "review_required" for column in db.execute("PRAGMA table_info(campus_checklists)")):
+                review_required INTEGER NOT NULL DEFAULT 0,
+                doc_id TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 0)""")
+            cols = {column["name"] for column in db.execute("PRAGMA table_info(campus_checklists)")}
+            if "review_required" not in cols:
                 db.execute("ALTER TABLE campus_checklists ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0")
+            if "doc_id" not in cols:
+                db.execute("ALTER TABLE campus_checklists ADD COLUMN doc_id TEXT NOT NULL DEFAULT ''")
+            if "revision" not in cols:
+                db.execute("ALTER TABLE campus_checklists ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            db.execute("""CREATE TABLE IF NOT EXISTS saved_profiles (
+                name TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                updated TEXT NOT NULL
+            )""")
 
     def _generate_json(self, prompt, cancelled, max_tokens=1100):
         backend = self.service.backend
@@ -158,20 +174,54 @@ class CampusChecklist:
             items = self._generate_json(corrected_prompt, cancelled, output)
             return None if items is None else validate(items)
 
-    def generate(self, doc_id, cancelled, progress=None):
+    def generate(self, doc_id, cancelled, progress=None, *, categories=None, allow_rule_fallback=False):
         self.service.sync_workspace()
         record = self.service.store.documents.get(doc_id)
         if record is None:
             raise ValueError("请选择已入库的通知")
+        active_categories = tuple(categories) if categories else tuple(CATEGORIES)
+        category_set = set(active_categories) | set(CATEGORIES)
+        with self.workspace.connect() as db:
+            doc_revision = self.workspace.document_revision(db, doc_id) or 0
         if self.service.backend is None:
-            raise ValueError("请先加载本地问答模型")
+            if not allow_rule_fallback:
+                raise ValueError("请先加载本地问答模型")
+            items = []
+            seen = set()
+            for fragment in notice_fragments(self.service.store.blocks[doc_id]):
+                if cancelled.is_set():
+                    return None
+                for item, frag, pos in self._rule_items(fragment, categories=active_categories):
+                    quote = item["quote"].strip()
+                    start = frag.start + pos
+                    identity = (frag.block.char_start, start, item["category"], quote, item["task"].strip())
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    label = f"表格第 {frag.row} 行" if frag.row else ""
+                    entry = {
+                        "task": item["task"].strip(), "category": item["category"], "quote": quote, "done": False,
+                        "source": asdict(block_source(self.service, frag.block, start, start + len(quote), label, excerpt=True)),
+                    }
+                    if frag.row:
+                        entry["table_context"] = f"{frag.header}\n{frag.text}"
+                    items.append(entry)
+            if not items:
+                raise ValueError("规则未在文档中提取到明确办理事项，请加载本地模型或检查文档内容")
+            key = uuid4().hex
+            with self.workspace.connect() as db:
+                db.execute(
+                    "INSERT INTO campus_checklists (id,title,created,profile,items,review_required,doc_id,revision) VALUES (?,?,?,?,?,?,?,?)",
+                    (key, record.title, datetime.now(timezone.utc).isoformat(), "", json.dumps(items, ensure_ascii=False), 1, doc_id, doc_revision),
+                )
+            return key
         count = getattr(self.service.backend, "count_tokens", estimate_tokens)
         context = int(self.service.setting("model.context", 4096))
         output = min(1200, context // 3)
         budget = min(self.service.budget, context - output - count(SYSTEM) - 64)
 
         def fits(fragments):
-            return count(self._prompt(fragments)) <= budget
+            return count(self._prompt(fragments, categories=active_categories)) <= budget
 
         batches, batch = [], []
         for original in notice_fragments(self.service.store.blocks[doc_id]):
@@ -192,7 +242,9 @@ class CampusChecklist:
                 return None
             if progress:
                 progress(f"正在提取第 {number}/{len(batches)} 批 · 已找到 {len(items)} 项")
-            located, used_rules = self._extract_batch(batch, cancelled, output, budget)
+            located, used_rules = self._extract_batch(
+                batch, cancelled, output, budget, categories=active_categories, allowed_categories=category_set,
+            )
             review_required |= used_rules
             for item, fragment, pos in located:
                 quote = item["quote"].strip()
@@ -215,35 +267,54 @@ class CampusChecklist:
             raise ValueError("该文档没有可提取的申报事项，请选择含条件、材料或截止时间的通知")
         key = uuid4().hex
         with self.workspace.connect() as db:
-            db.execute("INSERT INTO campus_checklists (id,title,created,profile,items,review_required) VALUES (?,?,?,?,?,?)", (
+            db.execute("INSERT INTO campus_checklists (id,title,created,profile,items,review_required,doc_id,revision) VALUES (?,?,?,?,?,?,?,?)", (
                 key, record.title, datetime.now(timezone.utc).isoformat(), "", json.dumps(items, ensure_ascii=False),
-                int(review_required),
+                int(review_required), doc_id, doc_revision,
             ))
         return key
 
     @staticmethod
-    def _prompt(fragments):
-        return EXTRACTION + "\n\n".join(fragment.render(i) for i, fragment in enumerate(fragments, 1))
+    def _prompt(fragments, *, categories=None):
+        if categories and set(categories) != CATEGORIES:
+            cat_str = "、".join(categories)
+            header = (
+                f'提取文档中明确的核查/办理事项，每条一个要求。输出 {{"items":[{{"task":"事项",'
+                f'"category":"{cat_str}选其一","block":1,"quote":"逐字原文"}}]}}。'
+                'block 是下文的片段编号。quote 必须逐字复制该编号下的原文，不可引用单独标注的表头。'
+                '遇到表格，结合表头理解各列，保留行内的适用对象、条件和日期。'
+                '保留原文的数字和限定范围。背景和介绍无需提取，没有事项则输出 {"items":[]}。\n\n'
+            )
+        else:
+            header = EXTRACTION
+        return header + "\n\n".join(fragment.render(i) for i, fragment in enumerate(fragments, 1))
 
-    def _extract_batch(self, batch, cancelled, output, budget, *, retry=True):
+    def _extract_batch(self, batch, cancelled, output, budget, *, retry=True, categories=None, allowed_categories=None):
+        allowed = allowed_categories or CATEGORIES
         try:
             located = self._validated_output(
-                self._prompt(batch), cancelled, output, budget,
-                lambda items: self._locate(items, batch), retry=retry,
+                self._prompt(batch, categories=categories), cancelled, output, budget,
+                lambda items: self._locate(items, batch, allowed_categories=allowed), retry=retry,
             )
             return located or [], False
         except ChecklistOutputError:
             if cancelled.is_set():
                 return [], False
             if len(batch) == 1:
-                return self._rule_items(batch[0]), True
+                return self._rule_items(batch[0], categories=categories), True
             middle = len(batch) // 2
-            left, left_rules = self._extract_batch(batch[:middle], cancelled, output, budget, retry=False)
-            right, right_rules = self._extract_batch(batch[middle:], cancelled, output, budget, retry=False)
+            left, left_rules = self._extract_batch(
+                batch[:middle], cancelled, output, budget, retry=False,
+                categories=categories, allowed_categories=allowed,
+            )
+            right, right_rules = self._extract_batch(
+                batch[middle:], cancelled, output, budget, retry=False,
+                categories=categories, allowed_categories=allowed,
+            )
             return left + right, left_rules or right_rules
 
     @staticmethod
-    def _rule_items(fragment):
+    def _rule_items(fragment, *, categories=None):
+        valid_cats = set(categories) | CATEGORIES if categories else CATEGORIES
         located = []
         candidates = (re.finditer(r"[^\n]+", fragment.text) if fragment.row
                       else re.finditer(r"[^。！？；\n]+[。！？；]?", fragment.text))
@@ -254,7 +325,7 @@ class CampusChecklist:
             category = None
             if fragment.row:
                 cells = [cell.strip() for cell in quote.strip("|").split("|")]
-                category = next((cell for cell in cells if cell in CATEGORIES), None)
+                category = next((cell for cell in cells if cell in valid_cats), None)
             if category is None:
                 sentence = re.sub(r"^(?:[-*•]\s+|\d+[.、）)]\s*)", "", quote)
                 category = next((name for name, pattern in RULE_MARKERS if pattern.match(sentence)), None)
@@ -264,14 +335,15 @@ class CampusChecklist:
         return located
 
     @staticmethod
-    def _locate(candidates, fragments):
+    def _locate(candidates, fragments, *, allowed_categories=None):
+        valid = allowed_categories or CATEGORIES
         located = []
         for index, item in enumerate(candidates, 1):
             block_id, task, quote, category = (item.get(key) for key in ("block", "task", "quote", "category"))
             if type(block_id) is not int or not 1 <= block_id <= len(fragments):
                 raise ChecklistOutputError(f"第 {index} 项的 block 须为 1 至 {len(fragments)} 的整数")
-            if not isinstance(category, str) or category not in CATEGORIES:
-                raise ChecklistOutputError(f"第 {index} 项的 category 须为条件、材料、步骤或截止日期")
+            if not isinstance(category, str) or category not in valid:
+                raise ChecklistOutputError(f"第 {index} 项的 category 须为 {'、'.join(sorted(valid))} 之一")
             if not isinstance(task, str) or not task.strip() or not isinstance(quote, str) or not quote.strip():
                 raise ChecklistOutputError(f"第 {index} 项的 task 和 quote 须为非空字符串")
             fragment = fragments[block_id - 1]
@@ -283,11 +355,82 @@ class CampusChecklist:
 
     def list_saved(self):
         with self.workspace.connect() as db:
-            return [dict(row) for row in db.execute("SELECT id,title,created FROM campus_checklists ORDER BY created DESC")]
+            rows = [dict(row) for row in db.execute(
+                "SELECT id,title,created,doc_id,revision FROM campus_checklists ORDER BY created DESC"
+            )]
+            for row in rows:
+                current_rev = self.workspace.document_revision(db, row["doc_id"]) if row.get("doc_id") else None
+                row["stale"] = bool(current_rev and row.get("revision") and current_rev > row["revision"])
+            return rows
 
     def load(self, key):
         with self.workspace.connect() as db:
-            return self._read(db, key)
+            data = self._read(db, key)
+            current_rev = self.workspace.document_revision(db, data.get("doc_id", "")) if data.get("doc_id") else None
+            data["stale"] = bool(current_rev and data.get("revision") and current_rev > data["revision"])
+            data["current_revision"] = current_rev
+            return data
+
+    def save_profile(self, name: str, content: str) -> None:
+        clean_name = name.strip()
+        clean_content = content.strip()
+        if not clean_name or not clean_content:
+            raise ValueError("画像名称和内容不能为空")
+        with self.workspace.connect() as db:
+            db.execute(
+                "INSERT INTO saved_profiles(name,content,updated) VALUES(?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET content=excluded.content,updated=excluded.updated",
+                (clean_name[:60], clean_content[:1200], datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+
+    def list_profiles(self) -> list[dict]:
+        with self.workspace.connect() as db:
+            return [dict(row) for row in db.execute("SELECT name,content,updated FROM saved_profiles ORDER BY updated DESC")]
+
+    def delete_profile(self, name: str) -> None:
+        with self.workspace.connect() as db:
+            db.execute("DELETE FROM saved_profiles WHERE name=?", (name,))
+
+    def export_ics(self, key: str, *, default_year: int | None = None) -> str:
+        """Extract deadline items from a saved checklist and format as an RFC 5545 .ics calendar."""
+        saved = self.load(key)
+        year_fallback = default_year or date.today().year
+        now_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//ZhiYuan//Workspace Checklist//ZH",
+            "CALSCALE:GREGORIAN",
+        ]
+        events_added = 0
+        for idx, item in enumerate(saved["items"], 1):
+            text = f"{item.get('task', '')} {item.get('quote', '')}"
+            match = DEADLINE_PATTERN.search(text)
+            if not match:
+                continue
+            y = int(match[1]) if match[1] else year_fallback
+            m, d = int(match[2]), int(match[3])
+            try:
+                dt = date(y, m, d)
+            except ValueError:
+                continue
+            day_str = dt.strftime("%Y%m%d")
+            summary = f"[{saved['title']}] {item.get('task', '')}".replace("\n", " ").replace(",", "\\,")
+            desc = f"分类：{item.get('category', '')}\\n原文：{item.get('quote', '')}".replace("\n", "\\n")
+            lines.extend([
+                "BEGIN:VEVENT",
+                f"UID:{saved['id']}-{idx}@zhiyuan.local",
+                f"DTSTAMP:{now_stamp}",
+                f"DTSTART;VALUE=DATE:{day_str}",
+                f"SUMMARY:{summary[:120]}",
+                f"DESCRIPTION:{desc[:500]}",
+                "END:VEVENT",
+            ])
+            events_added += 1
+        lines.append("END:VCALENDAR")
+        if events_added == 0:
+            raise ValueError("该清单中未识别到包含具体日期的事项，无法生成日历文件")
+        return "\r\n".join(lines) + "\r\n"
 
     @staticmethod
     def _read(db, key):
@@ -300,7 +443,9 @@ class CampusChecklist:
         with self.workspace.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             items = self._read(db, key)["items"]
-            items[index]["done"] = done
+            if not (0 <= index < len(items)):
+                raise ValueError("清单事项序号越界")
+            items[index]["done"] = bool(done)
             db.execute("UPDATE campus_checklists SET items=? WHERE id=?", (json.dumps(items, ensure_ascii=False), key))
 
     def match(self, key, profile, cancelled):

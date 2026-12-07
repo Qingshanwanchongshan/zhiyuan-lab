@@ -36,6 +36,13 @@
         "backend": {"type": "string", "enum": ["llama_cpp", "vision_server"], "default": "llama_cpp", "x-reload": false},
         "projector": {"type": "string", "default": "", "x-reload": false},
         "server": {"type": "string", "default": "", "x-reload": false},
+        "pretrain_backend": {"type": "string", "enum": ["none", "llama_cpp", "vision_server", "openai_api"], "default": "none", "x-reload": true},
+        "pretrain_path": {"type": "string", "default": "", "x-reload": true},
+        "pretrain_projector": {"type": "string", "default": "", "x-reload": true},
+        "pretrain_api_url": {"type": "string", "default": "", "x-reload": true},
+        "pretrain_api_key": {"type": "string", "default": "", "x-reload": true},
+        "pretrain_model_name": {"type": "string", "default": "", "x-reload": true},
+        "pretrain_label": {"type": "string", "default": "训练前基座模型", "x-reload": true},
         "path": {
           "type": "string",
           "default": "models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
@@ -92,7 +99,7 @@
       "required": ["temperature", "max_tokens", "top_p"],
       "properties": {
         "temperature": {"type": "number", "minimum": 0, "maximum": 1.5, "default": 0.2, "x-reload": true},
-        "max_tokens": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 512, "x-reload": true},
+        "max_tokens": {"type": "integer", "minimum": 64, "maximum": 4096, "default": 512, "x-reload": true},
         "top_p": {"type": "number", "minimum": 0.1, "maximum": 1.0, "default": 0.9, "x-reload": true}
       }
     },
@@ -101,7 +108,7 @@
       "additionalProperties": false,
       "required": ["budget", "history_turns"],
       "properties": {
-        "budget": {"type": "integer", "minimum": 512, "maximum": 4096, "default": 2048, "x-reload": false},
+        "budget": {"type": "integer", "minimum": 512, "maximum": 24576, "default": 2048, "x-reload": false},
         "history_turns": {"type": "integer", "minimum": 0, "maximum": 20, "default": 4, "x-reload": true}
       }
     },

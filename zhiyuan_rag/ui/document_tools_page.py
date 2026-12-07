@@ -54,7 +54,6 @@ class DocumentToolsPage(QWidget):
         self._compare_page()
         self._table_page()
         self._cross_table_page()
-        self._checklist_page()
         self._analysis_page()
         self._backup_page()
         self.refresh()
@@ -114,12 +113,22 @@ class DocumentToolsPage(QWidget):
         layout.addWidget(splitter, 1)
 
     def _review_page(self):
-        layout = self._page("识别校正")
+        layout = self._page("扫描件纠错")
+        hint = QLabel(
+            "用途：仅当导入扫描版 PDF 或图片出现文字识别错字时，可在此手工修正并重新索引；普通电子文档无需核对。",
+            objectName="muted",
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         self.blocks = QComboBox()
+        self.blocks.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.blocks.setMinimumContentsLength(12)
         self.blocks.currentIndexChanged.connect(self.load_block)
         actions = QHBoxLayout()
         actions.addWidget(self.blocks, 1)
-        self._button("保存校正并重建索引", self.correct_block, actions).setObjectName("primary")
+        save_btn = self._button("保存修改并更新索引", self.correct_block, actions)
+        save_btn.setObjectName("primary")
+        save_btn.setMinimumWidth(148)
         layout.addLayout(actions)
         splitter = QSplitter()
         self.block_text = QPlainTextEdit()
@@ -313,6 +322,10 @@ class DocumentToolsPage(QWidget):
             destination = Path(parent) / f"知源恢复-{uuid4().hex[:8]}"
             self.run(lambda cancelled: restore_workspace(path, destination), "restore")
 
+    def reload_workspace(self):
+        self.tools = DocumentTools(self.service)
+        self.refresh()
+
     def refresh(self):
         selected = self.document.currentData()
         self.service.sync_workspace()
@@ -334,7 +347,8 @@ class DocumentToolsPage(QWidget):
         self.document.blockSignals(False)
         self.search_catalog()
         self.load_document()
-        self.refresh_checklists()
+        if hasattr(self, "checklists"):
+            self.refresh_checklists()
         self.saved_reports.clear()
         for report in self.tools.reports():
             self.saved_reports.addItem(f'{report["title"]} · {report["created"]}', report)
@@ -352,8 +366,10 @@ class DocumentToolsPage(QWidget):
         with self.tools.workspace.connect() as db:
             self.block_revision = self.tools.workspace.document_revision(db, doc_id)
         for index, block in enumerate(self.service.store.blocks.get(doc_id, [])):
-            state = "已校正" if block.meta.get("recognition") == "reviewed" else "待核对"
-            self.blocks.addItem(f"第 {block.page_no} 页 · 区域 {index + 1} · {state}", index)
+            rec = block.meta.get("recognition")
+            state = "已校正" if rec == "reviewed" else ("扫描件待核对" if rec == "vision_unreviewed" else "电子原文")
+            snippet = " ".join(block.text.split())[:22]
+            self.blocks.addItem(f"第 {block.page_no} 页 · 第 {index + 1} 段 · {state}（{snippet}）", index)
         for table in self.tools.tables(doc_id):
             self.tables.addItem(f'第 {table["page"]} 页 · 表格 {table["block"] + 1}', table)
             self.cross_left.addItem(f'第 {table["page"]} 页 · 表格 {table["block"] + 1}', table)
