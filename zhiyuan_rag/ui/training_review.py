@@ -6,7 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
+    QAbstractItemView, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit, QStackedWidget,
     QPushButton, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -115,8 +115,10 @@ class LossChart(QWidget):
 class TrainingReviewPage(QWidget):
     def __init__(self, root: Path):
         super().__init__()
+        self.setObjectName("trainingReview")
         self.root = root
         self.results = root / "artifacts" / "current"
+        self.validation_path = None
         self.rows = []
         self.visible_rows = []
         self.status_label = QLabel(objectName="muted")
@@ -128,7 +130,7 @@ class TrainingReviewPage(QWidget):
         layout.setContentsMargins(20, 12, 20, 15)
         layout.setSpacing(9)
         heading = QHBoxLayout()
-        heading.addWidget(QLabel("训练结果", objectName="welcomeTitle"))
+        heading.addWidget(QLabel("评测数据", objectName="sectionTitle"))
         heading.addStretch()
         choose_results = QPushButton("选择结果")
         choose_results.clicked.connect(self.choose_results)
@@ -142,7 +144,25 @@ class TrainingReviewPage(QWidget):
         layout.addLayout(heading)
         layout.addWidget(self.status_label)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.build_answers(), "实答对比")
+        self.answer_view = QStackedWidget()
+        empty, empty_layout = panel()
+        empty.setObjectName("reviewEmpty")
+        empty_layout.setContentsMargins(36, 32, 36, 32)
+        empty_layout.addStretch()
+        empty_title = QLabel("载入验证题集", objectName="reviewEmptyTitle")
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_title)
+        self.empty_hint = QLabel(objectName="muted")
+        self.empty_hint.setWordWrap(True)
+        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self.empty_hint)
+        choose_validation = QPushButton("选择题集", objectName="primary")
+        choose_validation.clicked.connect(self.choose_validation)
+        empty_layout.addWidget(choose_validation, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch()
+        self.answer_view.addWidget(empty)
+        self.answer_view.addWidget(self.build_answers())
+        self.tabs.addTab(self.answer_view, "实答对比")
         self.tabs.addTab(self.build_losses(), "训练曲线与验证 loss")
         layout.addWidget(self.tabs, 1)
         self.refresh_now()
@@ -266,6 +286,12 @@ class TrainingReviewPage(QWidget):
             self.results = Path(directory)
             self.refresh_now()
 
+    def choose_validation(self):
+        file, _ = QFileDialog.getOpenFileName(self, "选择验证题集", str(self.root), "JSONL (*.jsonl)")
+        if file:
+            self.validation_path = Path(file)
+            self.refresh_now()
+
     def refresh_now(self):
         self.status_signature = None
         self.refresh_answers()
@@ -286,12 +312,16 @@ class TrainingReviewPage(QWidget):
             answers = self.results / "answers.jsonl"
             status_file = self.results / "status.json"
             reviews_file = self.results / "reviews.jsonl"
+            validation = self.validation_path or Config(self.root / "config.json").validation
             signature = tuple((path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
-                              for path in (answers, status_file, reviews_file))
+                              for path in (validation, answers, status_file, reviews_file))
             if signature == self.status_signature:
                 return
-            config = Config(self.root / "config.json")
-            questions = read_jsonl(config.validation)
+            questions = read_jsonl(validation)
+            if not questions:
+                self.show_empty("题集中没有记录，请选择包含验证题的 JSONL 文件。")
+                self.status_signature = signature
+                return
             saved = read_jsonl(answers, allow_partial=True) if answers.exists() else []
             reviews = read_jsonl(reviews_file) if reviews_file.exists() else []
             state = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else {}
@@ -309,8 +339,20 @@ class TrainingReviewPage(QWidget):
                                f"正确拒答 {values['unanswerable']}/{values['unanswerable_total']}{reviewed}")
             self.populate_table()
             self.status_signature = signature
+            self.answer_view.setCurrentIndex(1)
+        except FileNotFoundError:
+            self.show_empty("当前工作区没有找到验证题集。载入题集后，可查看逐题原文与回答对比。")
         except (OSError, ValueError, KeyError) as error:
-            self.status_label.setText(f"读取评测文件失败　{error}")
+            self.show_empty("评测数据读取失败。请确认题集和结果目录中的 JSONL 文件可以读取。", str(error))
+
+    def show_empty(self, hint, detail=""):
+        self.rows = []
+        self.visible_rows = []
+        self.status_signature = None
+        self.status_label.setText("暂无可展示的验证结果")
+        self.status_label.setToolTip(detail)
+        self.empty_hint.setText(hint)
+        self.answer_view.setCurrentIndex(0)
 
     def populate_table(self):
         selected = self.questions.currentRow()
@@ -377,4 +419,5 @@ class TrainingReviewPage(QWidget):
                                    f"末 25 步均值 {data['last25']:.3f}　·　最长 {data['max_tokens']} token")
         except (OSError, ValueError, KeyError) as error:
             self.loss_chart.set_steps([])
-            self.loss_meta.setText(str(error))
+            self.loss_meta.setText("当前阶段暂无训练日志")
+            self.loss_meta.setToolTip(str(error))

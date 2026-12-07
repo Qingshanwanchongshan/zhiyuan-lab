@@ -4,13 +4,13 @@ from PySide6.QtCore import Qt, QRectF
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 
 
-def navigation_icon(name):
+def navigation_icon(name, color="#675b84"):
     pixmap = QPixmap(40, 40)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.scale(2, 2)
-    pen = QPen(QColor("#58705b"), 1.4)
+    pen = QPen(QColor(color), 1.4)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
@@ -41,7 +41,7 @@ def navigation_icon(name):
         painter.drawLine(5, 6, 10, 15)
         painter.drawLine(14, 5, 10, 15)
         for x, y in ((5, 6), (14, 5), (10, 15)):
-            painter.setBrush(QColor("#e9eee7"))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QRectF(x - 2, y - 2, 4, 4))
     elif name == "web":
         painter.drawEllipse(QRectF(3, 3, 14, 14))

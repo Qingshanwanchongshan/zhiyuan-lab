@@ -72,6 +72,7 @@ class Crawler:
         retries: int = 3,
         user_agent: str = DEFAULT_UA,
         respect_robots: bool = True,
+        url_allowed=None,
     ) -> None:
         self.concurrency = concurrency
         self.per_host_delay = per_host_delay
@@ -79,6 +80,7 @@ class Crawler:
         self.retries = retries
         self.user_agent = user_agent
         self.respect_robots = respect_robots
+        self.url_allowed = url_allowed
         self._last_hit: dict[str, float] = {}
         self._robots: dict[str, urllib.robotparser.RobotFileParser] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -109,6 +111,8 @@ class Crawler:
             parsed = urllib.parse.urlsplit(target)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
                 raise ValueError("请输入无需登录的 HTTP 或 HTTPS 页面")
+            if self.url_allowed is not None and not self.url_allowed(target):
+                return None
             if target in visited or (self.respect_robots and not await self._allowed(target)):
                 return None
             visited.add(target)

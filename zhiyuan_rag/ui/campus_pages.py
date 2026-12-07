@@ -261,8 +261,11 @@ class ChecklistPage(CampusPage):
 
     def update_summary(self):
         items = self.current["items"] if self.current else []
-        self.summary.setText(f"已勾选 {sum(item['done'] for item in items)} / {len(items)} 项"
-                             if items else "生成清单后可逐项勾选")
+        summary = (f"已勾选 {sum(item['done'] for item in items)} / {len(items)} 项"
+                   if items else "生成清单后可逐项勾选")
+        if self.current and self.current["review_required"]:
+            summary += "\n部分内容使用规则摘录，请对照原通知核对并补充。"
+        self.summary.setText(summary)
 
     def show_item(self, index):
         if index < 0 or self.current is None:

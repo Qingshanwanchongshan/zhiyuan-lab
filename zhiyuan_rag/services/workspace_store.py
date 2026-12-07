@@ -74,6 +74,8 @@ class WorkspaceStore:
                 db.execute("ALTER TABLE turns ADD COLUMN provided_sources TEXT NOT NULL DEFAULT '{}'")
             if "blocked_claims" not in columns:
                 db.execute("ALTER TABLE turns ADD COLUMN blocked_claims TEXT NOT NULL DEFAULT '[]'")
+            if "tool_trace" not in columns:
+                db.execute("ALTER TABLE turns ADD COLUMN tool_trace TEXT NOT NULL DEFAULT '[]'")
 
     @contextmanager
     def connect(self):
@@ -189,19 +191,20 @@ class WorkspaceStore:
             rows = db.execute("SELECT * FROM turns WHERE session_id=? ORDER BY created, id", (session,))
             return [{**dict(row), "citations": json.loads(row["citations"]),
                      "provided_sources": json.loads(row["provided_sources"]),
-                     "blocked_claims": json.loads(row["blocked_claims"])} for row in rows]
+                     "blocked_claims": json.loads(row["blocked_claims"]),
+                     "tool_trace": json.loads(row["tool_trace"])} for row in rows]
 
     def save_turn(self, session, request, question, status, answer, citations, provided_sources=None,
-                  blocked_claims=()):
+                  blocked_claims=(), *, tool_trace=()):
         with self.connect() as db:
             db.execute(
                 """INSERT INTO turns(id, session_id, created, question, status, answer, citations, provided_sources,
-                                     blocked_claims)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
+                                     blocked_claims, tool_trace)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
                 (request, session, _now(), question, status, answer,
                  _json({key: asdict(value) for key, value in citations.items()}),
                  _json({key: asdict(value) for key, value in (provided_sources or {}).items()}),
-                 _json(blocked_claims)),
+                 _json(blocked_claims), _json(tool_trace)),
             )
             db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新会话'",
                        (" ".join(question.split())[:36], session))

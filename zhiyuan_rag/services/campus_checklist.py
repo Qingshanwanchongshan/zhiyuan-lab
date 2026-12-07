@@ -22,6 +22,12 @@ EXTRACTION = (
     '遇到表格，结合表头理解各列，保留行内的适用对象、条件和日期。'
     '保留原文的数字和限定范围。背景、教程和宣传介绍无需提取，没有申报事项则输出 {"items":[]}。\n\n'
 )
+RULE_MARKERS = (
+    ("截止日期", re.compile(r"^(?:[^，。；]{0,12})?(?:截止(?:时间|日期)?[为是：:]?|最迟于)\s*\d")),
+    ("材料", re.compile(r"^(?:申请人|申报人|申请者|申报者)?(?:须|需|必须|请)?(?:提交|提供|递交|上传).{0,32}(?:材料|证明|成绩单|证书|复印件|申请表)")),
+    ("条件", re.compile(r"^(?:(?:申请|申报)对象(?:为|：|:)|(?:申请人|申报人|申请者|申报者)(?:须|需|必须|应)(?:为|具备|满足|符合))")),
+    ("步骤", re.compile(r"^(?:请先|须先|需先|请在|请登录|请到|办理流程\s*[:：])")),
+)
 
 
 @dataclass(frozen=True)
@@ -96,9 +102,13 @@ class CampusChecklist:
         self.service = service
         self.workspace = service.workspace
         with self.workspace.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS campus_checklists (
                 id TEXT PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL,
-                profile TEXT NOT NULL, items TEXT NOT NULL)""")
+                profile TEXT NOT NULL, items TEXT NOT NULL,
+                review_required INTEGER NOT NULL DEFAULT 0)""")
+            if not any(column["name"] == "review_required" for column in db.execute("PRAGMA table_info(campus_checklists)")):
+                db.execute("ALTER TABLE campus_checklists ADD COLUMN review_required INTEGER NOT NULL DEFAULT 0")
 
     def _generate_json(self, prompt, cancelled, max_tokens=1100):
         backend = self.service.backend
@@ -126,8 +136,27 @@ class CampusChecklist:
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
-            raise ChecklistOutputError("模型未返回完整的事项列表，请重试") from exc
+            raise ChecklistOutputError("请返回含 items 数组的有效 JSON，每一项须为对象") from exc
         return items
+
+    def _validated_output(self, prompt, cancelled, output, budget, validate, *, retry=True):
+        if cancelled.is_set():
+            return None
+        try:
+            items = self._generate_json(prompt, cancelled, output)
+            return None if items is None else validate(items)
+        except ChecklistOutputError as exc:
+            if cancelled.is_set():
+                return None
+            if not retry:
+                raise
+            correction = f"上次输出有误：{exc}。请按以下要求重新生成完整 JSON。\n"
+            corrected_prompt = correction + prompt
+            count = getattr(self.service.backend, "count_tokens", estimate_tokens)
+            if count(corrected_prompt) > budget:
+                raise
+            items = self._generate_json(corrected_prompt, cancelled, output)
+            return None if items is None else validate(items)
 
     def generate(self, doc_id, cancelled, progress=None):
         self.service.sync_workspace()
@@ -156,13 +185,16 @@ class CampusChecklist:
         if batch:
             batches.append(batch)
         items = []
+        review_required = False
         seen = set()
         for number, batch in enumerate(batches, 1):
             if cancelled.is_set():
                 return None
             if progress:
                 progress(f"正在提取第 {number}/{len(batches)} 批 · 已找到 {len(items)} 项")
-            for item, fragment, pos in self._extract_batch(batch, cancelled, output):
+            located, used_rules = self._extract_batch(batch, cancelled, output, budget)
+            review_required |= used_rules
+            for item, fragment, pos in located:
                 quote = item["quote"].strip()
                 start = fragment.start + pos
                 identity = (fragment.block.char_start, start, item["category"], quote, item["task"].strip())
@@ -177,12 +209,15 @@ class CampusChecklist:
                     items[-1]["table_context"] = f"{fragment.header}\n{fragment.text}"
         if cancelled.is_set():
             return None
+        if not items and review_required:
+            raise ValueError("模型未返回有效清单，规则也未找到明确事项。请核对通知原文后重试")
         if not items:
             raise ValueError("该文档没有可提取的申报事项，请选择含条件、材料或截止时间的通知")
         key = uuid4().hex
         with self.workspace.connect() as db:
-            db.execute("INSERT INTO campus_checklists VALUES (?,?,?,?,?)", (
+            db.execute("INSERT INTO campus_checklists (id,title,created,profile,items,review_required) VALUES (?,?,?,?,?,?)", (
                 key, record.title, datetime.now(timezone.utc).isoformat(), "", json.dumps(items, ensure_ascii=False),
+                int(review_required),
             ))
         return key
 
@@ -190,31 +225,59 @@ class CampusChecklist:
     def _prompt(fragments):
         return EXTRACTION + "\n\n".join(fragment.render(i) for i, fragment in enumerate(fragments, 1))
 
-    def _extract_batch(self, batch, cancelled, output):
-        if cancelled.is_set():
-            return []
+    def _extract_batch(self, batch, cancelled, output, budget, *, retry=True):
         try:
-            candidates = self._generate_json(self._prompt(batch), cancelled, output)
-            return self._locate(candidates or [], batch)
+            located = self._validated_output(
+                self._prompt(batch), cancelled, output, budget,
+                lambda items: self._locate(items, batch), retry=retry,
+            )
+            return located or [], False
         except ChecklistOutputError:
+            if cancelled.is_set():
+                return [], False
             if len(batch) == 1:
-                raise
+                return self._rule_items(batch[0]), True
             middle = len(batch) // 2
-            return self._extract_batch(batch[:middle], cancelled, output) + self._extract_batch(batch[middle:], cancelled, output)
+            left, left_rules = self._extract_batch(batch[:middle], cancelled, output, budget, retry=False)
+            right, right_rules = self._extract_batch(batch[middle:], cancelled, output, budget, retry=False)
+            return left + right, left_rules or right_rules
+
+    @staticmethod
+    def _rule_items(fragment):
+        located = []
+        candidates = (re.finditer(r"[^\n]+", fragment.text) if fragment.row
+                      else re.finditer(r"[^。！？；\n]+[。！？；]?", fragment.text))
+        for match in candidates:
+            quote = match[0].strip()
+            if not quote:
+                continue
+            category = None
+            if fragment.row:
+                cells = [cell.strip() for cell in quote.strip("|").split("|")]
+                category = next((cell for cell in cells if cell in CATEGORIES), None)
+            if category is None:
+                sentence = re.sub(r"^(?:[-*•]\s+|\d+[.、）)]\s*)", "", quote)
+                category = next((name for name, pattern in RULE_MARKERS if pattern.match(sentence)), None)
+            if category is not None:
+                start = match.start() + len(match[0]) - len(match[0].lstrip())
+                located.append(({"task": quote, "quote": quote, "category": category}, fragment, start))
+        return located
 
     @staticmethod
     def _locate(candidates, fragments):
         located = []
-        for item in candidates:
+        for index, item in enumerate(candidates, 1):
             block_id, task, quote, category = (item.get(key) for key in ("block", "task", "quote", "category"))
-            if (type(block_id) is not int or not 1 <= block_id <= len(fragments)
-                    or not isinstance(category, str) or category not in CATEGORIES
-                    or not isinstance(task, str) or not task.strip() or not isinstance(quote, str) or not quote.strip()):
-                raise ChecklistOutputError("清单中有事项缺少类别或原文，请重试")
+            if type(block_id) is not int or not 1 <= block_id <= len(fragments):
+                raise ChecklistOutputError(f"第 {index} 项的 block 须为 1 至 {len(fragments)} 的整数")
+            if not isinstance(category, str) or category not in CATEGORIES:
+                raise ChecklistOutputError(f"第 {index} 项的 category 须为条件、材料、步骤或截止日期")
+            if not isinstance(task, str) or not task.strip() or not isinstance(quote, str) or not quote.strip():
+                raise ChecklistOutputError(f"第 {index} 项的 task 和 quote 须为非空字符串")
             fragment = fragments[block_id - 1]
             pos = fragment.text.find(quote.strip())
             if pos < 0:
-                raise ChecklistOutputError("清单中有事项的引文与通知原文不一致，请重试")
+                raise ChecklistOutputError(f"第 {index} 项的 quote 须逐字摘录片段 {block_id}")
             located.append((item, fragment, pos))
         return located
 
@@ -231,7 +294,7 @@ class CampusChecklist:
         row = db.execute("SELECT * FROM campus_checklists WHERE id=?", (key,)).fetchone()
         if row is None:
             raise ValueError("办事清单已不存在")
-        return {**dict(row), "items": json.loads(row["items"])}
+        return {**dict(row), "items": json.loads(row["items"]), "review_required": bool(row["review_required"])}
 
     def set_done(self, key, index, done):
         with self.workspace.connect() as db:
@@ -270,24 +333,20 @@ class CampusChecklist:
         if group:
             groups.append(group)
         for group in groups:
-            if cancelled.is_set():
-                return None
-            proposals = self._generate_json(prefix + json.dumps(group, ensure_ascii=False), cancelled, max_tokens=output)
+            expected = {entry["id"] for entry in group}
+            try:
+                proposals = self._validated_output(
+                    prefix + json.dumps(group, ensure_ascii=False), cancelled, output, budget,
+                    lambda items: self._validate_matches(items, expected, profile),
+                )
+            except ChecklistOutputError:
+                proposals = {
+                    number: {"status": MISSING, "reason": "模型返回的匹配结果无法核验，请对照原文人工确认。", "user_quote": ""}
+                    for number in expected
+                }
             if proposals is None:
                 return None
-            expected = {entry["id"] for entry in group}
-            for value in proposals:
-                number, status, reason, quote = (value.get(k) for k in ("id", "status", "reason", "user_quote"))
-                if type(number) is not int or number not in expected or number in updates:
-                    raise ValueError("条件匹配返回了无效的事项编号，请重试")
-                if not isinstance(status, str) or status not in STATUSES or not isinstance(reason, str) or not reason.strip():
-                    raise ValueError("条件匹配返回了无效的状态或理由，请重试")
-                quote = quote.strip() if isinstance(quote, str) else ""
-                if not quote or quote not in profile:
-                    if status != MISSING:
-                        reason = "请补充能直接核对本项要求的个人事实。"
-                    status, quote = MISSING, ""
-                updates[number] = {"status": status, "reason": reason.strip(), "user_quote": quote}
+            updates.update(proposals)
         if cancelled.is_set():
             return None
         with self.workspace.connect() as db:
@@ -298,3 +357,24 @@ class CampusChecklist:
             db.execute("UPDATE campus_checklists SET profile=?, items=? WHERE id=?",
                        (profile, json.dumps(items, ensure_ascii=False), key))
         return key
+
+    @staticmethod
+    def _validate_matches(items, expected, profile):
+        updates = {}
+        for value in items:
+            number, status, reason, quote = (value.get(key) for key in ("id", "status", "reason", "user_quote"))
+            if type(number) is not int or number not in expected or number in updates:
+                raise ChecklistOutputError("每个事项 id 须是本批给定的整数，且只能出现一次")
+            if not isinstance(status, str) or status not in STATUSES:
+                raise ChecklistOutputError(f"事项 {number} 的 status 须为已满足、需要补充信息或不匹配")
+            if not isinstance(reason, str) or not reason.strip() or not isinstance(quote, str):
+                raise ChecklistOutputError(f"事项 {number} 须提供非空 reason 和字符串 user_quote")
+            quote = quote.strip()
+            if not quote or quote not in profile:
+                if status != MISSING or quote:
+                    reason = "请补充能直接核对本项要求的个人事实。"
+                status, quote = MISSING, ""
+            updates[number] = {"status": status, "reason": reason.strip(), "user_quote": quote}
+        if updates.keys() != expected:
+            raise ChecklistOutputError("请为本批每个事项返回匹配结果")
+        return updates

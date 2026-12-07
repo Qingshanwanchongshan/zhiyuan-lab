@@ -186,8 +186,11 @@ def question_service_handler(service) -> Callable[[dict[str, Any]], Any]:
     def handle(payload):
         if payload.get("operation") != "ask" or not str(payload.get("question", "")).strip():
             raise ValueError("仅支持非空 ask 请求")
+        options = payload.get("options", {})
+        if options.get("agent"):
+            raise ValueError("工具 Agent 仅在本地问答工作台可用")
         request_id = uuid4().hex
-        events = list(service.events(request_id, payload["question"], **payload.get("options", {})))
+        events = list(service.events(request_id, payload["question"], **options))
         final = events[-1] if events else {"type": "error", "text": "远程节点没有返回事件"}
         citations = final.get("citations", {})
         final = {**final, "citations": {

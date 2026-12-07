@@ -1,8 +1,8 @@
 """展示解析出的原文，并以同一份页文本定位引用。"""
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QTextCursor, QPixmap, QPainter, QPen
-from PySide6.QtWidgets import QLabel, QPlainTextEdit, QSizePolicy, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QColor, QTextCursor, QPixmap, QPainter, QPen
+from PySide6.QtWidgets import QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout, QWidget
 
 
 def qt_position(text, offset):
@@ -20,6 +20,9 @@ class DocViewer(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.title)
+        self.open_web = QPushButton("在浏览器打开原网页")
+        self.open_web.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.web_url)))
+        layout.addWidget(self.open_web)
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image.setMinimumHeight(160)
@@ -31,6 +34,8 @@ class DocViewer(QWidget):
 
     def clear_source(self):
         self.title.clear()
+        self.web_url = ""
+        self.open_web.hide()
         self.image.clear()
         self.preview_pixmap = None
         self.image.hide()
@@ -39,6 +44,9 @@ class DocViewer(QWidget):
         self.text.setPlaceholderText("点击引用查看原文，或从知识库打开一份文档。")
 
     def show_source(self, source):
+        self.web_url = source.web_url
+        self.open_web.setToolTip(self.web_url)
+        self.open_web.setVisible(bool(self.web_url))
         self.image.clear()
         self.preview_pixmap = None
         self.image.hide()
@@ -56,7 +64,7 @@ class DocViewer(QWidget):
                 self.preview_pixmap = pixmap
                 self.resize_preview()
                 self.image.show()
-        page = f"第 {source.page} 页" if source.page else "文档正文"
+        page = self.web_url or (f"第 {source.page} 页" if source.page else "文档正文")
         self.text.setPlainText(source.text)
         self.text.setPlaceholderText("该文档没有可预览的文本。")
         self.text.setExtraSelections([])

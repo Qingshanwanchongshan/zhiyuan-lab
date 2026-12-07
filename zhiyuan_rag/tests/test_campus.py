@@ -11,6 +11,98 @@ from ._util import temp_dir
 
 
 class CampusWorkflowTest(unittest.TestCase):
+    def test_old_checklist_loads_after_review_flag_migration(self):
+        with temp_dir("campus-migration") as directory:
+            service = QuestionService(workspace_path=directory / "workspace.sqlite3")
+            with service.workspace.connect() as db:
+                db.execute("""CREATE TABLE campus_checklists (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, created TEXT NOT NULL,
+                    profile TEXT NOT NULL, items TEXT NOT NULL)""")
+                db.execute("INSERT INTO campus_checklists VALUES (?, ?, ?, ?, ?)", (
+                    "old", "通知", "2026-11-29", "已填写", json.dumps([{"done": True}]),
+                ))
+            saved = CampusChecklist(service).load("old")
+            self.assertEqual(saved["profile"], "已填写")
+            self.assertEqual(saved["items"], [{"done": True}])
+            self.assertFalse(saved["review_required"])
+
+    def test_checklist_retries_invalid_fields_and_quote_with_context(self):
+        quote = "申请人须提交加盖学院公章的成绩单"
+
+        for block, first_quote, error in ((True, quote, "block"), (1, "自拟证明", "quote")):
+            with self.subTest(error=error), temp_dir("campus-correction") as directory:
+                class Backend:
+                    prompts = []
+
+                    def chat(self, messages, **options):
+                        prompt = messages[-1]["content"]
+                        self.prompts.append(prompt)
+                        first = len(self.prompts) == 1
+                        yield json.dumps({"items": [{
+                            "task": "提交成绩单", "category": "材料", "block": block if first else 1,
+                            "quote": first_quote if first else quote,
+                        }]}, ensure_ascii=False)
+
+                path = directory / "notice.txt"
+                path.write_text(quote + "。", encoding="utf-8")
+                backend = Backend()
+                service = QuestionService(backend=backend, workspace_path=directory / "workspace.sqlite3")
+                todo = CampusChecklist(service)
+                key = todo.generate(service.add_document(path).doc_id, Event())
+                self.assertEqual(len(backend.prompts), 2)
+                self.assertIn(error, backend.prompts[1].splitlines()[0])
+                self.assertTrue(backend.prompts[1].endswith(backend.prompts[0]))
+                saved = todo.load(key)
+                self.assertFalse(saved["review_required"])
+                self.assertEqual(saved["items"][0]["quote"], quote)
+
+    def test_checklist_fallback_persists_exact_source_and_safe_match(self):
+        class Backend:
+            def __init__(self):
+                self.prompts = []
+
+            def chat(self, messages, **options):
+                self.prompts.append(messages[-1]["content"])
+                yield '{"items":['
+
+        with temp_dir("campus-fallback") as directory:
+            path = directory / "notice.txt"
+            text = "本活动旨在介绍奖学金。申请人须提交加盖学院公章的成绩单。"
+            path.write_text(text, encoding="utf-8")
+            backend = Backend()
+            service = QuestionService(backend=backend, workspace_path=directory / "workspace.sqlite3")
+            todo = CampusChecklist(service)
+            doc_id = service.add_document(path).doc_id
+            key = todo.generate(doc_id, Event())
+            self.assertEqual(len(backend.prompts), 2)
+            self.assertIn("有效 JSON", backend.prompts[1])
+            saved = CampusChecklist(service).load(key)
+            self.assertTrue(saved["review_required"])
+            item, = saved["items"]
+            self.assertEqual(item["quote"], "申请人须提交加盖学院公章的成绩单。")
+            self.assertEqual(item["task"], item["quote"])
+            source = item["source"]
+            self.assertEqual(source["text"][source["start"]:source["end"]], item["quote"])
+            todo.set_done(key, 0, True)
+            todo.match(key, "我有成绩单", Event())
+            self.assertEqual(len(backend.prompts), 4)
+            item, = todo.load(key)["items"]
+            self.assertTrue(item["done"])
+            self.assertEqual(item["match"]["status"], "需要补充信息")
+            self.assertEqual(item["match"]["user_quote"], "")
+
+            cancelled = Event()
+            original_chat = backend.chat
+
+            def cancel_retry(messages, **options):
+                if "上次输出有误" in messages[-1]["content"]:
+                    cancelled.set()
+                yield from original_chat(messages, **options)
+
+            backend.chat = cancel_retry
+            self.assertIsNone(todo.generate(doc_id, cancelled))
+            self.assertEqual([row["id"] for row in todo.list_saved()], [key])
+
     def test_award_uses_multimodal_backend_and_keeps_evidenced_fields(self):
         from pathlib import Path
 

@@ -7,7 +7,7 @@ from threading import Event
 from uuid import uuid4
 
 from ..core.context_builder import ANSWER_SYSTEM, BudgetContextBuilder
-from ..core.interfaces import Hit
+from ..core.interfaces import Chunk, Hit
 from ..core.query_router import RuleQueryRouter, weighted_rrf
 from ..core.reranker import MMRCrossReranker
 from ..core.splitter import estimate_tokens
@@ -51,6 +51,7 @@ class Source:
     row_label: str = ""
     image_path: str = ""
     bbox: tuple = ()
+    web_url: str = ""
 
     def __post_init__(self):
         object.__setattr__(self, "bbox", tuple(self.bbox))
@@ -401,9 +402,27 @@ class QuestionService:
             ordered.append(hit)
         return ordered
 
+    def _recent_messages(self, history, count_tokens):
+        messages = []
+        available = self.budget // 5
+        turns = max(0, int(self.setting("context.history_turns", 4)))
+        for question, response in list(reversed(history))[:turns]:
+            response = CITATION.sub("", response)
+            weight = count_tokens(question) + count_tokens(response) + 16
+            if weight > available:
+                break
+            available -= weight
+            messages[0:0] = [{"role": "user", "content": question}, {"role": "assistant", "content": response}]
+        return messages
+
     def events(self, request_id, query, cancelled=None, *, deep=False, direct=False, vector_only=False,
-               scope=None, history=(), refresh=True, verify=True, images=(), system_prompt=ANSWER_SYSTEM):
+               scope=None, history=(), refresh=True, verify=True, images=(), system_prompt=ANSWER_SYSTEM, web=None,
+               agent=False):
         cancelled = cancelled or Event()
+        if agent and (direct or images or vector_only):
+            yield {"request_id": request_id, "type": "error", "code": "AGENT_MODE",
+                   "text": "工具 Agent 用于文本问答。"}
+            return
         if images:
             yield from self.visual_events(request_id, query, images, cancelled, scope=scope, history=history)
             return
@@ -425,7 +444,65 @@ class QuestionService:
                     yield event("error", code="MODEL_MISSING", text="同题直答需要先配置本地 GGUF 模型。")
                     return
                 messages = [{"role": "user", "content": query}]
+            elif agent:
+                from .agent import Agent
+
+                if refresh:
+                    self.sync_workspace()
+                counter = getattr(self.backend, "count_tokens", estimate_tokens)
+                recent = self._recent_messages(history, counter) if scope is None else []
+                findings = yield from Agent(
+                    self, query, cancelled, deep=deep, scope=scope, web=web, history=recent,
+                ).run(event)
+                if cancelled.is_set():
+                    yield event("done", status="cancelled", text="")
+                    return
+                if not findings:
+                    yield event("done", status="no_evidence", text="工具未取得可用资料。请查看「处理过程」中的原因。", citations={})
+                    return
+                if not self.backend:
+                    yield self._tool_excerpt(event, [item.source for item in findings])
+                    return
+                records = {f"tool:{index}": item for index, item in enumerate(findings)}
+                chunks = {key: Chunk(key, key, item.context, 0, (), 0, len(item.context)) for key, item in records.items()}
+                bundle = BudgetContextBuilder(chunks, counter).build(
+                    [Hit(key, 1.0, "tool") for key in records], self.budget, recent, question=query,
+                    preferred=[key for key, item in records.items() if item.primary], system_prompt=system_prompt,
+                )
+                yield event("budget", tokens=bundle.token_used, limit=self.budget)
+                if not bundle.citations:
+                    yield self._tool_excerpt(event, [item.source for item in findings])
+                    return
+                messages = bundle.messages
+                sources = {number: records[key].source for number, key in bundle.citations.items()}
+                evidence = {number: chunks[key].text for number, key in bundle.citations.items()}
+                yield event("sources", sources=dict(sources))
             else:
+                web_sources = {}
+                web_chunks = {}
+                web_hits = []
+                if web:
+                    from .web_search import search_pages
+
+                    yield event("progress", text="正在搜索允许的网站")
+                    try:
+                        pages = search_pages(query, *web, cancelled)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        pages = []
+                        yield event("progress", web=True, text=f"联网搜索失败，将检查本地资料：{exc}")
+                    else:
+                        summary = f"已取得 {len(pages)} 个允许网站的网页正文" if pages else "没有可用的网页正文，将检查本地资料。"
+                        yield event("progress", web=True, text=summary)
+                    for index, page in enumerate(pages):
+                        key = f"web:{index}"
+                        terms = ngrams(query)
+                        passages = [page.text[start:start + 1200]
+                                    for start in range(0, len(page.text), 1000)]
+                        passage = max(passages, key=lambda text: len(terms & ngrams(text))).strip()
+                        web_chunks[key] = Chunk(key, key, passage, 0, (), 0, len(passage))
+                        web_sources[key] = Source(page.title or page.site, 0, passage, 0, len(passage),
+                                                  key, web_url=page.url)
+                        web_hits.append(Hit(key, 1.0, "web"))
                 hits, stages = self.retrieve(
                     query, deep=deep, vector_only=vector_only, scope=scope, refresh=refresh,
                 )
@@ -440,28 +517,22 @@ class QuestionService:
                 leading = stages["rrf"] if stages["rrf"] is not None else hits
                 chunks = self._chunks()
                 preferred = [] if vector_only else self._preferred_rows(query, chunks, scope)
-                if not preferred and (not leading or (
+                if not web_hits and not preferred and (not leading or (
                     not vector_only and self.confidence is not None and leading[0].score < self.confidence
                 )):
-                    text = "当前筛选下没有找到足够的依据。" if scope else NO_EVIDENCE
+                    text = ("允许的网站和本地资料均未提供可用依据。请检查联网设置或调整问题。"
+                            if web else "当前筛选下没有找到足够的依据。" if scope else NO_EVIDENCE)
                     yield event("done", status="no_evidence", text=text, citations={})
                     return
                 hits = self._with_preferred_rows(hits, preferred, chunks)
                 counter = getattr(self.backend, "count_tokens", estimate_tokens)
-                recent = []
-                available = self.budget // 5
-                turns = max(0, int(self.setting("context.history_turns", 4)))
-                for question, response in list(reversed(history))[:turns] if turns else []:
-                    response = CITATION.sub("", response)
-                    weight = counter(question) + counter(response) + 16
-                    if weight > available:
-                        break
-                    available -= weight
-                    recent[0:0] = [{"role": "user", "content": question},
-                                   {"role": "assistant", "content": response}]
+                recent = self._recent_messages(history, counter)
+                if web_hits:
+                    chunks = {**chunks, **web_chunks}
+                    hits = web_hits[:1] + hits[:1] + web_hits[1:] + hits[1:]
                 builder = BudgetContextBuilder(chunks, counter)
                 preferred_ids = {row.chunk_id for row in preferred}
-                focus = self.backend and len(preferred) == 1 and ROLE_QUESTION.search(query)
+                focus = not web_hits and self.backend and len(preferred) == 1 and ROLE_QUESTION.search(query)
                 context_options = {"question": query, "preferred": preferred_ids, "system_prompt": system_prompt}
                 bundle = builder.build(hits[:1], self.budget, recent, **context_options) if focus else None
                 if not bundle or not bundle.citations:
@@ -469,7 +540,8 @@ class QuestionService:
                                            self.budget, recent, **context_options)
                 messages = bundle.messages
                 evidence = {number: chunks[key].text for number, key in bundle.citations.items()}
-                sources = {number: self.source(chunks[key]) for number, key in bundle.citations.items()}
+                sources = {number: web_sources[key] if key in web_sources else self.source(chunks[key])
+                           for number, key in bundle.citations.items()}
                 yield event("budget", tokens=bundle.token_used, limit=self.budget)
                 if not evidence:
                     yield event("done", status="no_evidence", text=NO_EVIDENCE, citations={})
@@ -506,6 +578,9 @@ class QuestionService:
                 return
             if self.backend and not direct:
                 answer = final_answer(answer)
+                if agent and not answer:
+                    yield self._tool_excerpt(event, list(sources.values()))
+                    return
                 if not verify:
                     yield event("done", status="unverified" if answer else "no_answer",
                                 text=answer or "模型未生成可显示的回答。", citations={},
@@ -516,11 +591,14 @@ class QuestionService:
             blocked_claims = []
             if drafted:
                 answer, blocked_claims = yield from self._reflect(
-                    answer, query, evidence, sources, event, cancelled, deep, scope,
+                    answer, query, evidence, sources, event, cancelled, deep and not agent, scope,
                 )
             if cancelled.is_set():
                 yield event("done", status="cancelled", text=answer, citations={},
                             provided_sources=dict(sources) if self.backend else {})
+                return
+            if agent and not answer:
+                yield self._tool_excerpt(event, list(sources.values()), blocked_claims=blocked_claims)
                 return
             excerpts = self._uncited_draft_excerpts(query, uncited_draft, sources) if not answer and not deep else {}
             if excerpts:
@@ -534,7 +612,7 @@ class QuestionService:
             refs = {int(number) for number in CITATION.findall(answer)}
             yield event(
                 "done", text=answer.strip() or (
-                    "已检索到资料，但生成的答句未通过引用核验。可在「检索过程」查看原因。" if drafted else
+                    "已检索到资料，但生成的答句未通过引用核验。可在「处理过程」查看原因。" if drafted else
                     ("当前筛选下没有找到足够的依据。" if scope else NO_EVIDENCE)
                 ),
                 status="ok" if answer.strip() else "no_evidence",
@@ -543,7 +621,23 @@ class QuestionService:
                 blocked_claims=blocked_claims,
             )
         except Exception as exc:
-            yield event("error", code="QA_FAILED", text=str(exc), provided_sources=dict(sources) if self.backend else {})
+            if agent and cancelled.is_set():
+                yield event("done", status="cancelled", text="")
+            elif agent and sources:
+                yield event("tool", tool="", step=0, status="fallback", text="回答生成失败，显示已取得的工具资料。")
+                yield self._tool_excerpt(event, list(sources.values()))
+            else:
+                yield event("error", code="QA_FAILED", text=str(exc), provided_sources=dict(sources) if self.backend else {})
+
+    @staticmethod
+    def _tool_excerpt(event, sources, *, blocked_claims=()):
+        citations = dict(enumerate(sources, 1))
+        lines = []
+        for number, source in citations.items():
+            excerpt = source.text[source.start:source.end].strip()
+            lines.append("\n".join(f"> {line}" for line in excerpt.splitlines()) + f" [{number}]")
+        return event("done", status="excerpt", text="**工具结果**\n\n" + "\n\n".join(lines),
+                     citations=citations, provided_sources=citations, blocked_claims=blocked_claims)
 
     def visual_events(self, request_id, query, images, cancelled, *, scope=None, history=()):
         from ..core.vision_backend import image_content
@@ -632,12 +726,15 @@ class QuestionService:
                 if sources and all((not source.chunk_id and bool(source.image_path) and Path(source.image_path).is_file()) or
                                    self._source_is_current(source, chunks) for source in sources):
                     history.append((turn["question"], turn["answer"]))
+        tool_trace = []
         for event in self.events(request_id, query, cancelled, history=history, **options):
+            if event["type"] == "tool":
+                tool_trace.append({key: event[key] for key in ("tool", "step", "status", "text")})
             if self.workspace is not None and session_id and event["type"] in {"done", "error"}:
                 self.workspace.save_turn(
                     session_id, request_id, query, event.get("status", "failed"),
                     event.get("text", ""), event.get("citations", {}), event.get("provided_sources", {}),
-                    event.get("blocked_claims", ()),
+                    event.get("blocked_claims", ()), tool_trace=tool_trace,
                 )
             yield event
 
@@ -751,7 +848,11 @@ class QuestionService:
         excerpts = {}
         answer_grams = ngrams(CITATION.sub("", sentence))
         for number in {int(value) for value in CITATION.findall(sentence)} & sources.keys():
-            row = chunks[sources[number].chunk_id]
+            source = sources[number]
+            if source.web_url or source.chunk_id not in chunks:
+                excerpts[number - 1] = [source.text[source.start:source.end]]
+                continue
+            row = chunks[source.chunk_id]
             fields = row.meta.get("fields", {})
             date = date_parts(fields.get("会议日期", ""))
             tasks = fields.get("分工与后续事项", "")

@@ -100,6 +100,19 @@ def compare_table_rows(before, after, key):
     return changes
 
 
+def compare_revisions(workspace, old_revision, new_revision):
+    with workspace.connect() as db:
+        rows = [db.execute("SELECT blocks FROM revisions WHERE id=?", (value,)).fetchone()
+                for value in (old_revision, new_revision)]
+    if any(row is None for row in rows):
+        raise ValueError("指定版本不存在")
+    old, new = [json.loads(row["blocks"]) for row in rows]
+    before, after = [block["text"] for block in old], [block["text"] for block in new]
+    matcher = difflib.SequenceMatcher(a=before, b=after, autojunk=False)
+    return [{"kind": kind, "before": old[start_old:end_old], "after": new[start_new:end_new]}
+            for kind, start_old, end_old, start_new, end_new in matcher.get_opcodes() if kind != "equal"]
+
+
 class DocumentTools:
     def __init__(self, service):
         self.service = service
@@ -163,20 +176,7 @@ class DocumentTools:
                 "SELECT id, document FROM revisions WHERE doc_id=? ORDER BY id DESC", (doc_id,))]
 
     def compare(self, old_revision, new_revision):
-        with self.workspace.connect() as db:
-            rows = [db.execute("SELECT document,blocks FROM revisions WHERE id=?", (value,)).fetchone()
-                    for value in (old_revision, new_revision)]
-        if any(row is None for row in rows):
-            raise ValueError("指定版本不存在")
-        old, new = [json.loads(row["blocks"]) for row in rows]
-        before, after = [block["text"] for block in old], [block["text"] for block in new]
-        changes = []
-        matcher = difflib.SequenceMatcher(a=before, b=after, autojunk=False)
-        for kind, start_old, end_old, start_new, end_new in matcher.get_opcodes():
-            if kind == "equal":
-                continue
-            changes.append({"kind": kind, "before": old[start_old:end_old], "after": new[start_new:end_new]})
-        return changes
+        return compare_revisions(self.workspace, old_revision, new_revision)
 
     def tables(self, doc_id):
         return [{"block": index, "page": block.page_no, "rows": table_rows(block.text), "text": block.text}

@@ -3,24 +3,34 @@
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSize
-from PySide6.QtGui import QIcon, QPixmap, QTextCursor, QTextDocument
+from PySide6.QtCore import QSettings, Qt, QTimer, QSize
+from PySide6.QtGui import QColor, QIcon, QPixmap, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextDocumentFragment
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox,
-    QPlainTextEdit, QPushButton, QToolButton,
+    QProgressBar, QPushButton, QToolButton,
     QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from ..core.verifier import CITATION
 from ..infra.resource import resource_path
 from ..services.qa_service import Source, strip_block_notice
+from .chat_chrome import PromptInput, RevealPanel, WelcomeCanvas, motion_enabled
 from .doc_viewer import DocViewer
+from .navigation_icons import navigation_icon
 from .trace_panel import TracePanel
 from .workers import TaskRunner
 
 DEMO_PATH = resource_path("ui", "demo_notice.md")
 DEMO_QUESTION = "报名截止日期是哪天？"
 DOCUMENT_FILTER = "文档与图片 (*.pdf *.docx *.md *.markdown *.txt *.png *.jpg *.jpeg *.webp *.bmp)"
+MARKDOWN_FLAGS = (QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+                  | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+ANSWER_STYLE = (
+    "p { line-height: 155%; margin-bottom: 14px; }"
+    "a { color: #5543c1; text-decoration: none; }"
+    "h1, h2, h3 { color: #282045; }"
+)
+VISIBLE_HISTORY = 24
 
 
 def panel_layout(panel):
@@ -48,6 +58,13 @@ class ChatPage(QWidget):
         self.response_session = None
         self.running_question = ""
         self.draft = ""
+        self.displayed_question = ""
+        self.displayed_answer = ""
+        self.session_turns = []
+        self.history_sources = {}
+        self.history_claims = {}
+        self.input_session = None
+        self.session_drafts = {}
         self.import_details = []
         self.images = []
         self.runner = TaskRunner(self)
@@ -101,15 +118,11 @@ class ChatPage(QWidget):
         self.answer.setObjectName("answer")
         self.answer.setAccessibleName("回答")
         self.answer.document().setDocumentMargin(12)
-        self.answer.document().setDefaultStyleSheet(
-            "p { line-height: 155%; margin-bottom: 14px; }"
-            "a { color: #37704a; text-decoration: none; }"
-            "h1, h2, h3 { color: #244b32; }"
-        )
+        self.answer.document().setDefaultStyleSheet(ANSWER_STYLE)
         self.answer.anchorClicked.connect(self.open_link)
-        self.question = QLineEdit(placeholderText="输入关于文档的问题")
+        self.question = PromptInput()
         self.question.setAccessibleName("问题")
-        self.question.returnPressed.connect(self.ask)
+        self.question.submitted.connect(self.ask)
         self.question.textChanged.connect(self.update_controls)
         self.send = QPushButton("发送")
         self.send.setObjectName("primary")
@@ -123,53 +136,76 @@ class ChatPage(QWidget):
         self.verify_citations = QCheckBox("引用核验")
         self.verify_citations.setChecked(True)
         self.verify_citations.setToolTip("取消勾选后直接显示模型回答，深度问答仍会重排检索结果。")
-        self.status = QLabel("等待导入", objectName="muted")
+        self.tool_agent = QCheckBox("工具 Agent")
+        self.tool_agent.setToolTip("按问题调用本地工具。勾选联网搜索后，Agent 也可以搜索允许的网站。")
+        self.tool_agent.toggled.connect(self.update_controls)
+        self.web_search = QCheckBox("联网搜索")
+        self.web_search.setToolTip("开启后，问题会发送给你设置的搜索服务。")
+        self.web_preferences = QSettings("ZhiYuan", "WebSearch")
+        endpoint = self.web_preferences.value("endpoint", "", type=str)
+        hosts = self.web_preferences.value("hosts", "", type=str)
+        self.web_options = (endpoint, tuple(hosts.split()))
+        self.web_settings = QPushButton("网站范围")
+        self.web_settings.clicked.connect(self.configure_web_search)
+        self.web_search.toggled.connect(self.update_controls)
+        self.status = QLabel("等待导入", objectName="chatStatus")
         self.status.setWordWrap(True)
-        self.trace_button = QPushButton("检索过程", checkable=True)
+        self.trace_button = QPushButton("处理过程", checkable=True, objectName="quiet")
         self.scope_button = QPushButton()
         self.scope_button.hide()
         self.scope_button.clicked.connect(lambda: self.set_scope(None))
         self.trace = TracePanel()
         self.attempts = QListWidget()
-        self.attempts.setAccessibleName("引用核验与补查记录")
+        self.attempts.setAccessibleName("工具调用、引用核验与补查记录")
         self.attempts.setMaximumHeight(90)
-        process = QWidget()
+        process = RevealPanel(objectName="toolProcess")
         process_layout = QVBoxLayout(process)
-        process_layout.setContentsMargins(0, 0, 0, 0)
+        process_layout.setContentsMargins(8, 8, 8, 8)
         process_layout.addWidget(self.trace)
         process_layout.addWidget(self.attempts)
         process.hide()
-        self.trace_button.toggled.connect(process.setVisible)
+        self.trace_button.toggled.connect(process.reveal)
         center = QWidget()
         centered = QHBoxLayout(center)
         centered.setContentsMargins(0, 0, 0, 0)
         centered.addStretch()
         conversation = QWidget(objectName="conversation")
-        conversation.setMaximumWidth(940)
+        conversation.setMaximumWidth(900)
         center_layout = QVBoxLayout(conversation)
-        center_layout.setContentsMargins(24, 8, 24, 12)
-        center_layout.setSpacing(16)
+        center_layout.setContentsMargins(18, 12, 18, 16)
+        center_layout.setSpacing(12)
         centered.addWidget(conversation, 1)
         centered.addStretch()
         controls = QHBoxLayout()
-        controls.setSpacing(10)
+        controls.setSpacing(8)
         self.show_original = QPushButton("查看原文", checkable=True)
-        self.show_original.toggled.connect(lambda visible: self.source_panel.setVisible(visible))
-        for widget in (self.mode, self.verify_citations, self.trace_button):
+        for widget in (self.mode, self.tool_agent, self.web_search):
             controls.addWidget(widget)
-        controls.addStretch()
+        options = QPushButton("选项", checkable=True, objectName="quiet")
+        extra_options = QWidget()
+        extra_layout = QHBoxLayout(extra_options)
+        extra_layout.setContentsMargins(0, 0, 0, 0)
+        extra_layout.addWidget(self.verify_citations)
+        extra_layout.addWidget(self.web_settings)
+        extra_layout.addStretch()
+        extra_options.hide()
+        options.toggled.connect(extra_options.setVisible)
+        controls.addWidget(options)
         self.sessions = QComboBox()
         self.sessions.setAccessibleName("问答会话")
+        self.sessions.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sessions.setMinimumContentsLength(6)
         self.sessions.currentIndexChanged.connect(self.switch_session)
         self.new_session = QPushButton("新建会话")
         self.new_session.setObjectName("quiet")
         self.new_session.clicked.connect(self.create_session)
         self.turn_list = QComboBox()
         self.turn_list.setAccessibleName("会话问答记录")
+        self.turn_list.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.turn_list.setMinimumContentsLength(10)
         self.turn_list.currentIndexChanged.connect(self.show_turn)
         self.turn_list.hide()
         self.show_library = QPushButton("知识库", checkable=True)
-        self.show_library.toggled.connect(left.setVisible)
         self.history_button = QPushButton("历史记录", checkable=True)
         self.history_button.toggled.connect(self.turn_list.setVisible)
         for button in (self.show_library, self.history_button, self.show_original):
@@ -191,21 +227,12 @@ class ChatPage(QWidget):
             history_controls.addStretch()
             history_controls.addWidget(self.show_original)
             center_layout.addLayout(history_controls)
-        self.question_title = QLabel(objectName="questionTitle")
-        self.question_title.setTextFormat(Qt.TextFormat.PlainText)
-        self.question_title.setWordWrap(True)
-        self.question_title.hide()
-        self.question_title.setMaximumWidth(680)
-        question_row = QHBoxLayout()
-        question_row.addStretch()
-        question_row.addWidget(self.question_title)
-        center_layout.addLayout(question_row)
         self.body = QStackedWidget()
-        welcome = QWidget()
+        welcome = self.welcome_canvas = WelcomeCanvas()
         welcome_layout = QVBoxLayout(welcome)
-        welcome_layout.setContentsMargins(0, 20, 0, 40)
+        welcome_layout.setContentsMargins(12, 10, 12, 26)
         welcome_layout.addStretch(1)
-        title = QLabel("查询文档与图片", objectName="welcomeTitle")
+        title = QLabel("今天想查些什么？", objectName="welcomeTitle")
         title.setWordWrap(True)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.welcome_hint = QLabel(objectName="muted")
@@ -213,15 +240,15 @@ class ChatPage(QWidget):
         self.welcome_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         welcome_layout.addWidget(title)
         welcome_layout.addWidget(self.welcome_hint)
-        welcome_layout.addSpacing(28)
+        welcome_layout.addSpacing(20)
         welcome_actions = QHBoxLayout()
         welcome_actions.setSpacing(14)
         welcome_actions.addStretch()
-        import_documents = QPushButton("导入资料\n建立可检索的知识库", objectName="welcomeAction")
-        import_documents.setMinimumSize(210, 90)
+        import_documents = QPushButton("导入资料", objectName="welcomeAction")
+        import_documents.setIcon(navigation_icon("folder"))
         import_documents.clicked.connect(self.import_files)
-        read_image = QPushButton("图片提问\n读取截图、表格与图表", objectName="welcomeAction")
-        read_image.setMinimumSize(210, 90)
+        read_image = QPushButton("图片提问", objectName="welcomeAction")
+        read_image.setIcon(navigation_icon("image"))
         read_image.clicked.connect(self.attach_images)
         try_demo = QPushButton("载入演示文档", objectName="quiet")
         try_demo.clicked.connect(self.load_demo)
@@ -240,10 +267,27 @@ class ChatPage(QWidget):
         center_layout.addWidget(self.body, 1)
         center_layout.addWidget(process)
         status_row = QHBoxLayout()
+        self.activity = QProgressBar()
+        self.activity.setObjectName("chatActivity")
+        self.activity.setAccessibleName("正在处理问题")
+        self.activity.setRange(0, 0)
+        self.activity.setTextVisible(False)
+        self.activity.setFixedSize(42, 5)
+        self.activity.hide()
+        status_row.addWidget(self.activity)
         status_row.addWidget(self.status, 1)
         status_row.addWidget(self.scope_button)
+        self.jump_latest = QPushButton("回到最新", objectName="quiet")
+        self.jump_latest.clicked.connect(self.scroll_to_latest)
+        self.jump_latest.hide()
+        status_row.addWidget(self.jump_latest)
+        scrollbar = self.answer.verticalScrollBar()
+        scrollbar.valueChanged.connect(self.update_jump_latest)
+        scrollbar.rangeChanged.connect(self.update_jump_latest)
+        self.body.currentChanged.connect(self.update_jump_latest)
+        status_row.addWidget(self.trace_button)
         self.copy_answer = QPushButton("复制", objectName="quiet")
-        self.copy_answer.clicked.connect(lambda: QApplication.clipboard().setText(self.answer.toPlainText()))
+        self.copy_answer.clicked.connect(lambda: QApplication.clipboard().setText(self.displayed_answer))
         self.export_answer = QPushButton("导出", objectName="quiet")
         self.export_answer.clicked.connect(self.save_answer)
         self.feedback_button = QPushButton("反馈", objectName="quiet")
@@ -253,39 +297,54 @@ class ChatPage(QWidget):
             status_row.addWidget(button)
         center_layout.addLayout(status_row)
         compose = QHBoxLayout()
-        self.attach = QPushButton("添加图片")
+        self.attach = QPushButton("图片")
         self.attach.setObjectName("quiet")
+        self.attach.setIcon(navigation_icon("image"))
+        self.attach.setToolTip("添加图片")
         self.attach.clicked.connect(self.attach_images)
         self.clear_images = QPushButton("清除图片")
         self.clear_images.setObjectName("quiet")
         self.clear_images.clicked.connect(self.reset_images)
         self.image_hint = QLabel()
         attachments = QHBoxLayout()
-        attachments.addWidget(self.attach)
         attachments.addWidget(self.clear_images)
         attachments.addWidget(self.image_hint)
         self.thumbnails = QHBoxLayout()
         attachments.addLayout(self.thumbnails)
         attachments.addStretch()
-        attachments.addWidget(self.stop)
-        attachments.addWidget(self.send)
         composer = QWidget(objectName="composer")
         composer_layout = QVBoxLayout(composer)
-        composer_layout.setContentsMargins(18, 10, 14, 12)
-        composer_layout.setSpacing(8)
+        composer_layout.setContentsMargins(12, 8, 12, 11)
+        composer_layout.setSpacing(4)
         compose.addWidget(self.question, 1)
         composer_layout.addLayout(compose)
         composer_layout.addLayout(attachments)
-        center_layout.addWidget(composer)
-        center_layout.addLayout(controls)
+        controls.insertWidget(0, self.attach)
+        controls.addStretch()
+        controls.addWidget(self.stop)
+        controls.addWidget(self.send)
+        composer_layout.addLayout(controls)
+        composer_layout.addWidget(extra_options)
+        def place_composer(index):
+            focused = self.question.hasFocus()
+            if index == 0:
+                welcome_layout.insertWidget(4, composer)
+            else:
+                center_layout.addWidget(composer)
+            composer.show()
+            if focused:
+                self.question.setFocus()
+
+        self.body.currentChanged.connect(place_composer)
+        place_composer(self.body.currentIndex())
         self.question.setObjectName("questionInput")
-        self.question.setMinimumHeight(56)
-        self.question.setPlaceholderText("输入问题，或添加图片后提问…")
+        self.question.setPlaceholderText("向知源提问…")
+        self.question.setToolTip("Enter 发送，Shift + Enter 换行")
 
         self.references = QListWidget()
         self.references.setObjectName("referenceList")
         self.references.setAccessibleName("回答引用")
-        self.references.setMaximumHeight(125)
+        self.references.setFixedHeight(45)
         self.references.setWordWrap(True)
         self.references.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.references.itemActivated.connect(self.open_item)
@@ -302,12 +361,14 @@ class ChatPage(QWidget):
         right_layout.addWidget(self.references)
         right_layout.addWidget(self.viewer, 1)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter = self.splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(8)
         for widget in (left, center, right):
             splitter.addWidget(widget)
         left.hide()
         right.hide()
+        self.show_library.toggled.connect(lambda visible: self.toggle_panel(left, self.show_original, visible))
+        self.show_original.toggled.connect(lambda visible: self.toggle_panel(right, self.show_library, visible))
         splitter.setCollapsible(1, False)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([205, 660, 270])
@@ -322,6 +383,16 @@ class ChatPage(QWidget):
             else:
                 self.switch_session()
         self.update_controls()
+
+    def toggle_panel(self, panel, other_button, visible):
+        if visible and self.splitter.width() < 940:
+            other_button.setChecked(False)
+        panel.setVisible(visible)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() < 940 and self.show_original.isChecked() and self.show_library.isChecked():
+            self.show_library.setChecked(False)
 
     def start(self, job, *, session=None):
         self.send.setEnabled(False)
@@ -488,13 +559,59 @@ class ChatPage(QWidget):
         self.show_original.setChecked(True)
         self.viewer.show_source(Source("上传图片", 1, "", 0, 0, "", image_path=path))
 
+    def configure_web_search(self):
+        from ..services.web_search import validate_settings
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("联网搜索设置")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("SearXNG 搜索接口（须启用 JSON）"))
+        endpoint = QLineEdit(self.web_options[0])
+        endpoint.setPlaceholderText("https://搜索服务域名/search")
+        layout.addWidget(endpoint)
+        layout.addWidget(QLabel("允许访问的完整域名（以空格分隔，子域名请单独填写）"))
+        hosts = QLineEdit(" ".join(self.web_options[1]))
+        hosts.setPlaceholderText("www.example.org policy.example.org")
+        layout.addWidget(hosts)
+        error = QLabel()
+        layout.addWidget(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+
+        def save():
+            try:
+                self.web_options = validate_settings(endpoint.text(), hosts.text())
+            except ValueError as exc:
+                error.setText(str(exc))
+                return
+            self.web_preferences.setValue("endpoint", self.web_options[0])
+            self.web_preferences.setValue("hosts", " ".join(self.web_options[1]))
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
     def ask(self):
-        query = self.question.text().strip()
-        if not query or not (self.documents.count() or self.images) or self.runner.thread is not None or self.closing:
+        query = self.question.toPlainText().strip()
+        agent = self.tool_agent.isChecked()
+        if (not query or not (agent or self.documents.count() or self.images or self.web_search.isChecked())
+                or self.runner.thread is not None or self.closing):
             return
         if self.other_busy():
             self.status.setText("请等待其他知识库任务结束")
             return
+        if agent and self.images:
+            self.status.setText("请移除图片以使用工具 Agent，或取消勾选后进行图文问答。")
+            return
+        web = None
+        if self.web_search.isChecked():
+            if self.images:
+                self.status.setText("请关闭联网搜索后发送图片，或移除图片后搜索网页。")
+                return
+            if not self.web_options[0] and not self.configure_web_search():
+                return
+            web = self.web_options
         deep = self.mode.currentIndex() == 1
         verify = self.verify_citations.isChecked()
         scope = self.scope
@@ -505,21 +622,25 @@ class ChatPage(QWidget):
         self.reference_hint.setText("正在查找支持回答的原文。")
         self.viewer.clear_source()
         self.trace.reset_trace()
+        self.trace.setVisible(not agent)
         self.attempts.clear()
+        if agent:
+            self.trace_button.setChecked(True)
         self.trace_button.setToolTip("")
         self.pending.clear()
-        self.answer.clear()
-        self.question_title.setText(query)
-        self.question_title.show()
         self.body.setCurrentWidget(self.answer)
-        self.status.setText("正在检索")
+        self.start_transcript(query)
+        self.status.setText("正在规划工具调用" if agent else "正在检索")
         self.running_question = query
         self.draft = ""
         session = self.sessions.currentData()
         images = tuple(self.images)
         self.start(lambda request_id, cancelled: self.service.session_events(
-            session, request_id, query, cancelled, deep=deep, scope=scope, verify=verify, images=images,
+            session, request_id, query, cancelled, deep=deep, scope=scope, verify=verify, images=images, web=web, agent=agent,
         ), session=session)
+        self.question.clear()
+        self.reset_images()
+        self.question.setFocus()
 
     def load_sessions(self, selected=None):
         selected = selected or self.sessions.currentData()
@@ -537,7 +658,16 @@ class ChatPage(QWidget):
         self.switch_session()
 
     def switch_session(self):
-        self.reset_images()
+        session = self.sessions.currentData()
+        if self.input_session != session:
+            if self.input_session is not None:
+                self.session_drafts[self.input_session] = self.question.toPlainText(), tuple(self.images)
+            self.input_session = session
+            draft, images = self.session_drafts.get(session, ("", ()))
+            self.images = list(images)
+            self.image_hint.setText(f"已添加 {len(images)} 张图片" if images else "")
+            self.refresh_thumbnails()
+            self.question.setPlainText(draft)
         self.reload_turns()
         self.pending.clear()
         self.blocked_claims.clear()
@@ -546,12 +676,9 @@ class ChatPage(QWidget):
         self.viewer.clear_source()
         self.references.clear()
         self.sources.clear()
-        self.question.clear()
         if self.runner.thread is not None and self.response_session == self.sessions.currentData():
-            self.question_title.setText(self.running_question)
-            self.question_title.show()
             self.body.setCurrentWidget(self.answer)
-            self.answer.setPlainText(self.draft)
+            self.start_transcript(self.running_question, self.draft)
             if self.running_sources:
                 self.show_sources(self.running_sources)
             self.status.setText("正在生成")
@@ -560,9 +687,10 @@ class ChatPage(QWidget):
 
     def reload_turns(self):
         session = self.sessions.currentData()
+        self.session_turns = self.workspace.turns(session)
         self.turn_list.blockSignals(True)
         self.turn_list.clear()
-        for turn in reversed(self.workspace.turns(session)):
+        for turn in reversed(self.session_turns):
             self.turn_list.addItem(turn["question"][:70], turn)
         if self.turn_list.count() == 0:
             self.turn_list.addItem("暂无问答记录")
@@ -574,22 +702,29 @@ class ChatPage(QWidget):
         if self.runner.thread is not None and self.response_session == self.sessions.currentData():
             return
         turn = self.turn_list.currentData()
+        self.trace.reset_trace()
+        self.attempts.clear()
         self.references.clear()
         self.sources.clear()
         self.blocked_claims.clear()
         self.viewer.clear_source()
         if turn:
-            self.question_title.setText(turn["question"])
-            self.question_title.show()
+            tool_trace = turn.get("tool_trace", ())
+            self.trace.setVisible(not tool_trace)
+            for step in tool_trace:
+                self.show_tool_step(step)
             self.body.setCurrentWidget(self.answer)
+            self.displayed_question = turn["question"]
             self.render_answer(turn["answer"], turn["status"], {
                 int(number): Source(**source) for number, source in turn["citations"].items()
             }, {
                 int(number): Source(**source) for number, source in turn.get("provided_sources", {}).items()
-            }, blocked_claims=turn.get("blocked_claims", ()))
+            }, blocked_claims=turn.get("blocked_claims", ()), before=turn["id"])
+            self.answer.verticalScrollBar().setValue(self.answer.verticalScrollBar().maximum())
         else:
             self.reference_hint.setText("回答中的引用将显示在这里。")
-            self.question_title.hide()
+            self.displayed_question = self.displayed_answer = ""
+            self.answer.clear()
             self.body.setCurrentIndex(0)
             self.status.setText("可提问" if self.documents.count() else "等待导入")
         self.update_controls()
@@ -618,7 +753,7 @@ class ChatPage(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "导出回答", "知源回答.txt", "文本 (*.txt)")
         if path:
             try:
-                Path(path).write_text(self.question_title.text() + "\n\n" + self.answer.toPlainText(), encoding="utf-8")
+                Path(path).write_text(self.displayed_question + "\n\n" + self.displayed_answer, encoding="utf-8")
                 self.status.setText("回答已导出")
             except OSError as exc:
                 QMessageBox.warning(self, "导出失败", str(exc))
@@ -655,16 +790,21 @@ class ChatPage(QWidget):
         self.document_count.setText(f"{count} 份文档")
         self.show_library.setText(f"知识库 · {count}")
         self.welcome_hint.setText(
-            "在下方输入问题，回答会附上可定位的原文引用。"
-            if count else "导入文档建立知识库，或添加图片直接提问。"
+            "检索你的资料，按引用回到原文。"
+            if count else "导入文档，或上传图片开始提问。"
         )
-        self.question.setEnabled(bool(count or self.images))
-        self.send.setEnabled(bool((count or self.images) and idle and self.question.text().strip()))
+        can_ask = bool(count or self.images or self.web_search.isChecked() or self.tool_agent.isChecked())
+        self.question.setEnabled(not self.closing)
+        self.send.setEnabled(bool(can_ask and idle and self.question.toPlainText().strip()))
+        self.activity.setVisible(not idle and motion_enabled())
+        self.tool_agent.setEnabled(idle)
+        self.web_search.setEnabled(idle)
+        self.web_settings.setEnabled(idle)
         self.attach.setEnabled(idle)
         self.clear_images.setEnabled(idle and bool(self.images))
         self.clear_images.setVisible(bool(self.images))
         self.stop.setVisible(not idle)
-        has_answer = idle and self.body.currentWidget() is self.answer and bool(self.answer.toPlainText().strip())
+        has_answer = idle and self.body.currentWidget() is self.answer and bool(self.displayed_answer.strip())
         self.copy_answer.setVisible(has_answer)
         self.export_answer.setVisible(has_answer)
         self.feedback_button.setVisible(has_answer and bool(self.workspace))
@@ -691,6 +831,21 @@ class ChatPage(QWidget):
         self.pending.clear()
         scroll.setValue(scroll.maximum() if follow else position)
 
+    def update_jump_latest(self, *_args):
+        scroll = self.answer.verticalScrollBar()
+        visible = self.body.currentWidget() is self.answer and scroll.maximum() - scroll.value() > 72
+        self.jump_latest.setVisible(visible)
+
+    def scroll_to_latest(self):
+        scroll = self.answer.verticalScrollBar()
+        scroll.setValue(scroll.maximum())
+
+    def show_tool_step(self, event):
+        tool = f" · {event['tool']}" if event["tool"] else ""
+        step = f"第 {event['step']} 步" if event["step"] else "Agent"
+        self.attempts.addItem(f"{step}{tool} · {event['text']}")
+        self.attempts.scrollToBottom()
+
     def on_event(self, event):
         if event["request_id"] != self.request_id:
             return
@@ -711,10 +866,16 @@ class ChatPage(QWidget):
             self.pending.append(event["text"])
         elif kind == "progress":
             self.status.setText(event["text"])
+            if event.get("web"):
+                self.attempts.addItem(event["text"])
         elif kind == "sources":
             self.show_sources(self.running_sources)
         elif kind == "stage":
             self.trace.update_stage(event)
+        elif kind == "tool":
+            self.show_tool_step(event)
+            if event["status"] == "running":
+                self.status.setText(event["text"])
         elif kind == "verification" and self.runner.cancelled and not self.runner.cancelled.is_set():
             self.status.setText(f'正在核验引用 · 第 {event["attempt"] + 1} 次')
             result = "证据支持" if event["status"] == "supported" else event.get("reason", "证据不足")
@@ -734,7 +895,7 @@ class ChatPage(QWidget):
                     self.set_scope(None)
                 self.viewer.clear_source()
             if event.get("demo"):
-                self.question.setText(DEMO_QUESTION)
+                self.question.setPlainText(DEMO_QUESTION)
                 self.question.setFocus()
         elif kind == "import_done":
             self.status.setText(event["text"])
@@ -747,6 +908,7 @@ class ChatPage(QWidget):
             self.flush()
             self.status.setText("任务失败")
             self.status.setToolTip(event["text"])
+            self.displayed_answer = event["text"]
             self.answer.append(escape(event["text"]))
             self.body.setCurrentWidget(self.answer)
             self.reference_hint.setText("本次任务没有确认的引用。")
@@ -754,7 +916,7 @@ class ChatPage(QWidget):
             self.flush()
             self.render_answer(event["text"], event["status"], event.get("citations", {}),
                                event.get("provided_sources", self.running_sources),
-                               blocked_claims=event.get("blocked_claims", ()))
+                               blocked_claims=event.get("blocked_claims", ()), before=event["request_id"])
 
     def show_sources(self, sources, citations=None, *, unverified=False):
         self.sources = dict(sources)
@@ -773,13 +935,86 @@ class ChatPage(QWidget):
         for number, source in sorted(self.sources.items()):
             label = f"资料 {number}（已引用）" if number in self.confirmed_sources else f"资料 {number}"
             page = f"第 {source.page} 页" if source.page else ""
-            details = [label, page, source.section, source.row_label, source.title]
+            details = [label, page, source.section, source.row_label, source.title, source.web_url]
             self.references.addItem(" · ".join(part for part in details if part))
             item = self.references.item(self.references.count() - 1)
             item.setData(Qt.ItemDataRole.UserRole, number)
             item.setToolTip(item.text())
+        self.references.setFixedHeight(min(125, max(45, 12 + 40 * self.references.count())))
 
-    def render_answer(self, text, status, citations, provided_sources=None, *, blocked_claims=()):
+    @staticmethod
+    def markdown_document(text):
+        document = QTextDocument()
+        document.setDefaultStyleSheet(ANSWER_STYLE)
+        document.setMarkdown(text, MARKDOWN_FLAGS)
+        return document
+
+    @staticmethod
+    def add_turn_heading(cursor, question):
+        user_block = QTextBlockFormat()
+        user_block.setAlignment(Qt.AlignmentFlag.AlignRight)
+        user_block.setLeftMargin(36)
+        user_block.setTopMargin(24)
+        user_block.setBottomMargin(12)
+        user_text = QTextCharFormat()
+        user_text.setForeground(QColor("#37275f"))
+        user_text.setFontWeight(600)
+        cursor.insertBlock(user_block, user_text)
+        cursor.insertText(question, user_text)
+        assistant_block = QTextBlockFormat()
+        assistant_block.setTopMargin(6)
+        assistant_block.setBottomMargin(8)
+        assistant_text = QTextCharFormat()
+        assistant_text.setForeground(QColor("#655784"))
+        assistant_text.setFontWeight(600)
+        cursor.insertBlock(assistant_block, assistant_text)
+        cursor.insertText("知源", assistant_text)
+        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+
+    def start_transcript(self, question, draft="", *, before=None):
+        self.displayed_question = question
+        self.displayed_answer = ""
+        self.answer.clear()
+        self.history_sources.clear()
+        self.history_claims.clear()
+        cursor = QTextCursor(self.answer.document())
+        history = self.session_turns
+        if before is not None:
+            end = next((index for index, turn in enumerate(history) if turn["id"] == before), len(history))
+            history = history[:end]
+        if len(history) > VISIBLE_HISTORY:
+            cursor.insertText("已显示最近的对话。可从「历史记录」定位更早的问答。")
+        for index, turn in enumerate(history[-VISIBLE_HISTORY:]):
+            unverified = turn["status"] == "unverified"
+            linked = turn["provided_sources"] if unverified else turn["citations"]
+            numbered = {int(number): Source(**source) for number, source in linked.items()}
+            self.history_sources[index] = numbered
+            self.history_claims[index] = turn["blocked_claims"]
+            self.add_turn_heading(cursor, turn["question"])
+            markdown = self.answer_markdown(
+                turn["answer"], turn["status"], numbered, turn["blocked_claims"],
+                citation_prefix=f"cite-history:{index}/", review_link=f"qa-history-review:{index}",
+            )
+            document = self.markdown_document(markdown)
+            cursor.insertFragment(QTextDocumentFragment(document))
+        self.add_turn_heading(cursor, question)
+        if draft:
+            cursor.insertText(draft)
+        self.answer.verticalScrollBar().setValue(self.answer.verticalScrollBar().maximum())
+        return cursor
+
+    def answer_markdown(self, text, status, linkable, blocked, *, citation_prefix="cite:", review_link="qa-review:blocked"):
+        text = strip_block_notice(text)
+        if blocked and status == "no_evidence":
+            text = ""
+        markdown = CITATION.sub(lambda match: self.citation_link(match, linkable, citation_prefix), text)
+        if blocked:
+            markdown += f"\n\n[查看被拦截内容（{len(blocked)} 条）]({review_link})"
+        if status == "unverified":
+            markdown = "**模型回答未经引用核验**\n\n" + markdown
+        return markdown
+
+    def render_answer(self, text, status, citations, provided_sources=None, *, blocked_claims=(), before=None):
         scroll = self.answer.verticalScrollBar()
         position = scroll.value()
         follow = position >= scroll.maximum() - 12
@@ -788,18 +1023,11 @@ class ChatPage(QWidget):
         unverified = status == "unverified"
         self.show_sources(provided_sources or {}, citations, unverified=unverified)
         linkable = self.sources if unverified else self.confirmed_sources
-        text = strip_block_notice(text)
-        if self.blocked_claims and status == "no_evidence":
-            text = ""
-        markdown = CITATION.sub(lambda match: self.citation_link(match, linkable), text)
-        if self.blocked_claims:
-            markdown += f"\n\n[查看被拦截内容（{len(self.blocked_claims)} 条）](qa-review:blocked)"
-        if unverified:
-            markdown = "**模型回答未经引用核验**\n\n" + markdown
-        self.answer.document().setMarkdown(
-            markdown, QTextDocument.MarkdownFeature.MarkdownDialectGitHub
-            | QTextDocument.MarkdownFeature.MarkdownNoHTML,
-        )
+        markdown = self.answer_markdown(text, status, linkable, self.blocked_claims)
+        document = self.markdown_document(markdown)
+        cursor = self.start_transcript(self.displayed_question, before=before)
+        cursor.insertFragment(QTextDocumentFragment(document))
+        self.displayed_answer = document.toPlainText()
         scroll.setValue(scroll.maximum() if follow else position)
         self.status.setText({
             "ok": "已完成", "excerpt": "原文摘录", "no_evidence": "依据不足",
@@ -838,26 +1066,37 @@ class ChatPage(QWidget):
             self.show_original.setChecked(True)
             self.viewer.show_source(self.service.document_preview(doc_id))
 
-    def citation_link(self, match, linkable):
+    def citation_link(self, match, linkable, prefix="cite:"):
         number = int(match.group(1))
-        return f"[\\[{number}\\]](cite:{number})" if number in linkable else match.group()
+        return f"[\\[{number}\\]]({prefix}{number})" if number in linkable else match.group()
 
     def open_link(self, url):
         number = url.path()
         if url.scheme() == "cite" and number.isdigit() and int(number) in self.sources:
             self.show_original.setChecked(True)
             self.viewer.show_source(self.sources[int(number)])
+        elif url.scheme() == "cite-history":
+            turn, _, cite = number.partition("/")
+            if turn.isdigit() and cite.isdigit():
+                source = self.history_sources.get(int(turn), {}).get(int(cite))
+                if source:
+                    self.show_original.setChecked(True)
+                    self.viewer.show_source(source)
         elif url.scheme() == "qa-review" and number == "blocked" and self.blocked_claims:
-            self.show_blocked_claims()
+            self.show_blocked_claims(self.blocked_claims)
+        elif url.scheme() == "qa-history-review" and number.isdigit():
+            claims = self.history_claims.get(int(number))
+            if claims:
+                self.show_blocked_claims(claims)
 
-    def show_blocked_claims(self):
+    def show_blocked_claims(self, claims):
         dialog = QDialog(self)
         dialog.setWindowTitle("被引用核验拦截的内容")
         layout = QVBoxLayout(dialog)
         details = QPlainTextEdit(readOnly=True)
         details.setPlainText("\n\n".join(
             f"{i}. {claim['text']}\n拦截原因：{claim['reason']}"
-            for i, claim in enumerate(self.blocked_claims, 1)
+            for i, claim in enumerate(claims, 1)
         ))
         layout.addWidget(details)
         close = QPushButton("关闭")
