@@ -135,6 +135,10 @@ def _build_components(snapshot):
                 backend = VisionBackend(
                     model_resolution.path, snapshot.get("model.projector"), snapshot.get("model.server"),
                     context=int(snapshot.get("model.context", 8192)), threads=threads,
+                    lora_path=snapshot.get("model.vision_lora"), device=snapshot.get("model.vision_device"),
+                    gpu_layers=snapshot.get("model.vision_gpu_layers"),
+                    cache_ram_mib=snapshot.get("model.vision_cache_ram_mib"),
+                    image_min_tokens=snapshot.get("model.vision_image_min_tokens", 1024),
                 )
             else:
                 backend = LlamaCppBackend(
@@ -336,6 +340,17 @@ def main(argv=None) -> int:
     logmod.install_exception_hooks(reporter)
     logmod.install_qt_message_handler()
 
+    from .ui.main_window import configure_workstation_font
+    configure_workstation_font()
+    from .services.local_accounts import LocalAccounts
+    from .ui.account_dialog import AccountDialog
+    from PySide6.QtWidgets import QDialog
+    account_path = _workspace_path(manager.snapshot, args).parent / "local-accounts.sqlite3"
+    accounts = LocalAccounts(account_path)
+    if AccountDialog(accounts, login=True).exec() != QDialog.DialogCode.Accepted:
+        return 0
+    app.local_accounts = accounts
+
     from .core.pretrain_backend import build_pretrain_backend
 
     backend, embedder, reranker, keyword, model_resolution, notes = _build_components(manager.snapshot)
@@ -347,6 +362,8 @@ def main(argv=None) -> int:
     log.info("组件状态：%s", "；".join(notes))
 
     workspace = _workspace_path(manager.snapshot, args)
+    if accounts.actor().user_id != 1:
+        workspace = workspace.parent / "users" / str(accounts.actor().user_id) / "workspace.sqlite3"
     workspace.parent.mkdir(parents=True, exist_ok=True)
     try:
         service = QuestionService(
@@ -359,6 +376,7 @@ def main(argv=None) -> int:
         print(f"无法打开工作区：{exc}", file=sys.stderr)
         return 1
 
+    service.local_accounts = accounts
     metrics = Metrics()
     observed = instrument(service, metrics=metrics)
     if service.workspace is not None:

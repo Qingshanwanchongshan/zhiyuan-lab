@@ -674,6 +674,13 @@ class QuestionService:
                scope=None, history=(), refresh=True, verify=True, images=(), system_prompt=ANSWER_SYSTEM, web=None,
                agent=False, backend_override=None):
         cancelled = cancelled or Event()
+        accounts = getattr(self, "local_accounts", None)
+        if accounts is not None:
+            try:
+                accounts.actor()
+            except PermissionError as exc:
+                yield {"request_id": request_id, "type": "error", "text": str(exc)}
+                return
         active_backend = self.backend if backend_override is None else backend_override
         if agent and (direct or images or vector_only):
             yield {"request_id": request_id, "type": "error", "code": "AGENT_MODE",
@@ -933,12 +940,18 @@ class QuestionService:
 
     def compare_model_events(
         self, request_id, query, cancelled=None, *, use_rag=True, deep=False, scope=None,
-        agent=False, verify=True, system_prompt=ANSWER_SYSTEM, fallback_direct_when_unconnected=False,
+        agent=False, verify=True, system_prompt=ANSWER_SYSTEM, fallback_direct_when_unconnected=False, include_short=False,
     ):
         """Run side-by-side comparison between pre-training (reserved interface) and post-training models."""
         from time import perf_counter
 
         cancelled = cancelled or Event()
+        # Local multimodal servers must run serially to avoid holding two models in RAM.
+        from ..core.vision_backend import VisionBackend
+        if (isinstance(self.backend, VisionBackend)
+                and isinstance(self.pretrain_backend, VisionBackend)
+                and self.backend is not self.pretrain_backend):
+            self.backend.close()
         # 1. Pre-training model side (reserved interface)
         if self.pretrain_backend is not None:
             started = perf_counter()
@@ -982,6 +995,40 @@ class QuestionService:
                 ),
             }
 
+        if cancelled.is_set():
+            return
+
+        if (isinstance(self.pretrain_backend, VisionBackend)
+                and self.pretrain_backend is not self.backend):
+            self.pretrain_backend.close()
+
+        if include_short and not cancelled.is_set():
+            from pathlib import Path
+            from ..core.context_builder import SYSTEM
+            root = Path(__file__).resolve().parents[2]
+            vision = root.parent / "zhiyuan-lab/models/vision"
+            adapter = root / "training-runs/text-v2/v2-f16.gguf"
+            short_backend = None
+            try:
+                short_backend = VisionBackend(
+                    vision / "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                    vision / "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+                    vision / "llama-server.exe", lora_path=adapter,
+                    context=8192, gpu_layers=0, cache_ram_mib=0)
+                started = perf_counter()
+                first = None
+                for ev in self.events(request_id, query, cancelled, deep=deep, verify=verify,
+                                      scope=scope, agent=False, backend_override=short_backend,
+                                      system_prompt=SYSTEM + "直接给出简短答案，通常一至三句话，保留必要条件与引用。"):
+                    if ev["type"] == "delta" and first is None and ev.get("text", "").strip():
+                        first = perf_counter() - started
+                    yield {**ev, "side": "short", "first": first,
+                           "model_info": {"label": "V2 简短回答", "adapter": str(adapter)}}
+            except Exception as exc:
+                yield {"request_id": request_id, "type": "error", "side": "short", "text": str(exc)}
+            finally:
+                if short_backend is not None:
+                    short_backend.close()
         if cancelled.is_set():
             return
 

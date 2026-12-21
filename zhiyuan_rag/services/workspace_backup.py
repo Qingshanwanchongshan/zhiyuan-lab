@@ -91,6 +91,12 @@ def restore_workspace(archive_path, destination):
             mapping[entry["original"]] = str(path)
         db = sqlite3.connect(database)
         try:
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("恢复数据库完整性检查失败")
+            required = {"revisions", "library", "turns", "sessions"}
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not required.issubset(tables):
+                raise ValueError("备份缺少必要工作区数据表")
             with db:
                 for revision, document, blocks, chunks in db.execute("SELECT id,document,blocks,chunks FROM revisions").fetchall():
                     record = json.loads(document)

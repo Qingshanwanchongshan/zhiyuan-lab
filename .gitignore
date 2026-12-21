@@ -26,3 +26,5 @@ artifacts/current/
 .env.*
 !.env.example
 data/
+
+/login-preview.png

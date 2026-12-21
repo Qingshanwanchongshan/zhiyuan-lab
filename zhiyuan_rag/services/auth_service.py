@@ -31,10 +31,12 @@ class AuthService:
         username = username.strip()
         if not username or len(username) > 64:
             raise ValueError("用户名长度应为 1 到 64 个字符")
-        if role not in {"user", "admin"}:
+        if role not in {"user", "admin", "bootstrap"}:
             raise ValueError("未知角色")
         with self.database.transaction(immediate=True) as connection:
             count = connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if role == "bootstrap":
+                role = "admin" if count == 0 else "user"
             if role == "admin" and count:
                 principal = current_principal()
                 if not principal.is_admin:
@@ -91,3 +93,18 @@ class AuthService:
                 raise ValueError("账号不存在")
             self.database.audit(connection, actor.user_id, "account.disable", "user", user_id,
                                 "ok", str(bool(disabled)))
+
+    @require_role("admin")
+    def promote(self, user_id: int) -> None:
+        """Promote an active regular user; record the acting administrator."""
+        actor = current_principal()
+        with self.database.transaction(immediate=True) as connection:
+            row = connection.execute("SELECT role,disabled FROM users WHERE id=?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("账号不存在")
+            if row["disabled"]:
+                raise ValueError("请先恢复封禁账号，再设为管理员")
+            if row["role"] != "user":
+                raise ValueError("该账号已经是管理员")
+            connection.execute("UPDATE users SET role='admin' WHERE id=?", (user_id,))
+            self.database.audit(connection, actor.user_id, "account.promote", "user", user_id, "ok")

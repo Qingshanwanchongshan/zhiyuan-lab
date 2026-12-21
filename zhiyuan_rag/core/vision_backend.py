@@ -31,12 +31,18 @@ def image_content(path):
 class VisionBackend:
     supports_images = True
 
-    def __init__(self, model_path, projector_path, server_path, *, context=8192, threads=None):
+    def __init__(self, model_path, projector_path, server_path, *, context=8192, threads=None,
+                 lora_path=None, device=None, gpu_layers=None, cache_ram_mib=None, image_min_tokens=1024):
         self.model_path = Path(model_path).resolve(strict=True)
         self.projector_path = Path(projector_path).resolve(strict=True)
         self.server_path = Path(server_path).resolve(strict=True)
         self.context = context
         self.threads = threads
+        self.lora_path = Path(lora_path).resolve(strict=True) if lora_path else None
+        self.device = device
+        self.gpu_layers = gpu_layers
+        self.cache_ram_mib = cache_ram_mib
+        self.image_min_tokens = image_min_tokens
         self.process = None
         self.lock = RLock()
         self.key = secrets.token_urlsafe(32)
@@ -68,8 +74,14 @@ class VisionBackend:
         self.log = self.log_path.open("ab")
         args = [str(self.server_path), "-m", str(self.model_path), "--mmproj", str(self.projector_path),
                 "--host", "127.0.0.1", "--port", str(port), "--api-key", self.key,
-                "-c", str(self.context), "-ngl", "auto", "--parallel", "1",
-                "--image-min-tokens", "1024"]
+                "-c", str(self.context), "-ngl", "auto" if self.gpu_layers is None else str(self.gpu_layers),
+                "--parallel", "1", "--image-min-tokens", str(self.image_min_tokens)]
+        if self.device:
+            args += ["--device", self.device]
+        if self.cache_ram_mib is not None:
+            args += ["--cache-ram", str(self.cache_ram_mib)]
+        if self.lora_path:
+            args += ["--lora", str(self.lora_path)]
         if self.threads:
             args += ["-t", str(self.threads)]
         self.process = subprocess.Popen(
@@ -91,11 +103,13 @@ class VisionBackend:
         self.close()
         raise RuntimeError(f"视觉模型加载超时，请查看 {self.log_path}")
 
-    def chat(self, messages, temperature=0.2, max_tokens=512):
+    def chat(self, messages, temperature=0.2, max_tokens=512, *, seed=None):
         with self.lock:
             self._start()
             payload = {"messages": list(messages), "temperature": temperature,
                        "max_tokens": max_tokens, "stream": True}
+            if seed is not None:
+                payload["seed"] = seed
             try:
                 with self._request("/v1/chat/completions", payload) as response:
                     for raw in response:

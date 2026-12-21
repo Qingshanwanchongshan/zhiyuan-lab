@@ -551,6 +551,31 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         tools = self.menuBar().addMenu("工具")
         self.tools_menu = tools
+        resource_action = QAction("配置、资源与数据…", self)
+        def manage_resources():
+            from .resource_data_dialog import ResourceDataDialog
+            ResourceDataDialog(self).exec()
+        resource_action.triggered.connect(manage_resources)
+        tools.addAction(resource_action)
+        accounts = getattr(QApplication.instance(), "local_accounts", None)
+        if accounts is not None:
+            account_action = QAction("账号与权限…", self)
+            def manage_account():
+                from .account_dialog import AccountDialog
+                AccountDialog(accounts, self).exec()
+            account_action.triggered.connect(manage_account)
+            tools.addAction(account_action)
+            if accounts.actor().is_admin:
+                user_action = QAction("用户管理（管理员）…", self)
+                def manage_users():
+                    from .account_dialog import UserManagementDialog
+                    UserManagementDialog(accounts, self).exec()
+                user_action.triggered.connect(manage_users)
+                tools.addAction(user_action)
+            logout_action = QAction("退出登录并关闭程序", self)
+            logout_action.triggered.connect(self.close)
+            tools.addAction(logout_action)
+            self.setWindowTitle(self.windowTitle() + f" · {accounts.actor().username} ({accounts.actor().role})")
         motion_settings = self._appearance
         motion = QAction("界面动效", self, checkable=True)
         motion.setChecked(motion_settings.value("motion", True, type=bool))

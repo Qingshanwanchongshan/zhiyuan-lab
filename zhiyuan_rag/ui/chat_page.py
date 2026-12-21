@@ -140,6 +140,10 @@ class ChatPage(QWidget):
         self.stop = QPushButton("停止")
         self.stop.clicked.connect(self.stop_task)
         self.stop.setEnabled(False)
+        self.answer_model = QComboBox()
+        self.answer_model.addItems(["当前模型 · 完整回答", "V2 · 简短回答"])
+        self.answer_model.setAccessibleName("回答模型")
+        self.answer_model.setToolTip("V2 用于文字资料短答案；图片请使用当前模型。")
         self.mode = QComboBox()
         self.mode.addItems(["快速问答", "深度问答"])
         self.mode.setAccessibleName("检索模式")
@@ -190,7 +194,7 @@ class ChatPage(QWidget):
         controls = QHBoxLayout()
         controls.setSpacing(8)
         self.show_original = QPushButton("查看原文", checkable=True)
-        for widget in (self.mode, self.tool_agent, self.web_search):
+        for widget in (self.answer_model, self.mode, self.tool_agent, self.web_search):
             controls.addWidget(widget)
         options = QPushButton("选项", checkable=True, objectName="quiet")
         extra_options = QWidget()
@@ -687,7 +691,11 @@ class ChatPage(QWidget):
 
     def ask(self):
         query = self.question.toPlainText().strip()
-        agent = self.tool_agent.isChecked()
+        short_answer = self.answer_model.currentIndex() == 1
+        if short_answer and self.images:
+            self.status.setText("V2 简短回答仅用于文字资料，请切回当前模型处理图片")
+            return
+        agent = self.tool_agent.isChecked() and not short_answer
         if (not query or not (agent or self.documents.count() or self.images or self.web_search.isChecked())
                 or self.runner.thread is not None or self.closing):
             return
@@ -728,12 +736,42 @@ class ChatPage(QWidget):
         self.draft = ""
         session = self.sessions.currentData()
         images = tuple(self.images)
-        self.start(lambda request_id, cancelled: self.service.session_events(
-            session, request_id, query, cancelled, deep=deep, scope=scope, verify=verify, images=images, web=web, agent=agent,
+        self.start(lambda request_id, cancelled: self._answer_events(
+            short_answer, session, request_id, query, cancelled,
+            deep=deep, scope=scope, verify=verify, images=images, web=web, agent=agent,
         ), session=session)
         self.question.clear()
         self.reset_images()
         self.question.setFocus()
+
+    def _answer_events(self, short_answer, session, request_id, query, cancelled, **options):
+        if not short_answer:
+            yield from self.service.session_events(session, request_id, query, cancelled, **options)
+            return
+        from ..core.vision_backend import VisionBackend
+        from ..core.context_builder import SYSTEM
+        root = Path(__file__).resolve().parents[2]
+        adapter = root / "training-runs/text-v2/v2-f16.gguf"
+        vision = root.parent / "zhiyuan-lab/models/vision"
+        if not adapter.is_file():
+            yield {"request_id": request_id, "type": "error", "text": "V2 适配器不存在，请检查 training-runs/text-v2"}
+            return
+        # Release resident local servers before loading the short-answer model.
+        for backend in (self.service.backend, self.service.pretrain_backend):
+            if isinstance(backend, VisionBackend):
+                backend.close()
+        backend = VisionBackend(
+            vision / "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            vision / "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+            vision / "llama-server.exe", lora_path=adapter,
+            context=8192, gpu_layers=0, cache_ram_mib=0,
+        )
+        options.update(backend_override=backend, agent=False,
+                       system_prompt=SYSTEM + "直接给出简短答案，通常一至三句话；保留必要条件与来源编号，不使用无关标题。")
+        try:
+            yield from self.service.session_events(session, request_id, query, cancelled, **options)
+        finally:
+            backend.close()
 
     def load_sessions(self, selected=None):
         selected = selected or self.sessions.currentData()

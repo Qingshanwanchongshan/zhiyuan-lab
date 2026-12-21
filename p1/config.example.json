@@ -1,0 +1,15 @@
+{
+  "temperature": 0,
+  "seed": 42,
+  "max_tokens": 128,
+  "quantization": "Q4_K_M",
+  "review_policy": "single_pass",
+  "backend": {
+    "model_path": "REPLACE_WITH_Q4_GGUF",
+    "projector_path": "REPLACE_WITH_PROJECTOR_GGUF",
+    "server_path": "REPLACE_WITH_LLAMA_SERVER",
+    "lora_path": null,
+    "image_min_tokens": 1024,
+    "context": 2048
+  }
+}

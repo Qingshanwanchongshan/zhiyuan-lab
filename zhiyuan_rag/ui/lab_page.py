@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QGridLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton, QSplitter,
     QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -208,8 +208,8 @@ class ComparePage(QWidget):
         self.runner.idle.connect(self.on_idle)
         self.request_id = None
         self.results = {}
-        self.drafts = {"pretrain": "", "posttrain": ""}
-        self.rendered_state = {"pretrain": None, "posttrain": None}
+        self.drafts = {"pretrain": "", "short": "", "posttrain": ""}
+        self.rendered_state = {"pretrain": None, "short": None, "posttrain": None}
         self.sources_map: dict[int, object] = {}
         self.sources = []
         self.record = {}
@@ -229,7 +229,7 @@ class ComparePage(QWidget):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.input = QLineEdit(placeholderText="输入同一个问题，对比「训练前模型」与「训练后模型」的回答效果…")
+        self.input = QLineEdit(placeholderText="输入同一个问题，对比训练前、V2 简短回答、训练后…")
         self.input.returnPressed.connect(self.compare)
         self.qa_mode = QComboBox()
         self.qa_mode.addItem("知识库问答", "rag")
@@ -255,7 +255,7 @@ class ComparePage(QWidget):
         self.fallback_direct.setChecked(False)
         self.open_logs_btn = QPushButton("查看离线训练曲线", objectName="quiet")
         self.open_logs_btn.clicked.connect(self.open_training_review_requested.emit)
-        self.status = QLabel("输入问题即可运行双模型对照；左侧训练前模型接口已预留。", objectName="muted")
+        self.status = QLabel("同题三模型对比：训练前 / V2 简短回答 / 训练后，依次加载。", objectName="muted")
         meta_row.addWidget(self.pretrain_badge)
         meta_row.addWidget(QLabel("｜", objectName="muted"))
         meta_row.addWidget(self.posttrain_badge)
@@ -271,8 +271,9 @@ class ComparePage(QWidget):
         compare_split = QSplitter(Qt.Orientation.Horizontal)
 
         for key, title, subtitle in (
-            ("pretrain", "训练前模型回答", "未微调基座模型 · 接口已预留"),
-            ("posttrain", "训练后模型回答", "当前知识库优化模型 · 完整文档阅读 + 规范排版"),
+            ("pretrain", "训练前", "原始基座"),
+            ("short", "简短回答", "V2 · 短答案"),
+            ("posttrain", "训练后", "当前模型"),
         ):
             card = QWidget(objectName="panel")
             col = QVBoxLayout(card)
@@ -284,6 +285,7 @@ class ComparePage(QWidget):
             status_lbl = QLabel(subtitle, objectName="muted")
             hdr.addWidget(title_lbl)
             hdr.addStretch()
+            status_lbl.setWordWrap(True)
             hdr.addWidget(status_lbl)
             if key == "pretrain":
                 quick_cfg = QPushButton("配置接口", objectName="quiet")
@@ -298,28 +300,28 @@ class ComparePage(QWidget):
             col.addWidget(browser, 1)
 
             rev_line = QFrame()
-            rev_layout = QHBoxLayout(rev_line)
+            rev_layout = QGridLayout(rev_line)
             rev_layout.setContentsMargins(0, 4, 0, 0)
             rev_layout.setSpacing(8)
             self.review[key] = {}
-            for field, label_text in (
+            for review_index, (field, label_text) in enumerate((
                 ("correct", "准确性"),
                 ("supported", "引文支持"),
                 ("format", "排版规范"),
                 ("refusal", "无依据拒答"),
-            ):
-                rev_layout.addWidget(QLabel(label_text, objectName="muted"))
+            )):
+                rev_layout.addWidget(QLabel(label_text, objectName="muted"), review_index // 2, (review_index % 2) * 2)
                 mark = QComboBox()
                 mark.addItems(["待核对", "是", "否", "不适用"])
                 self.review[key][field] = mark
-                rev_layout.addWidget(mark)
-            rev_layout.addStretch()
+                rev_layout.addWidget(mark, review_index // 2, (review_index % 2) * 2 + 1)
+
             col.addWidget(rev_line)
 
             compare_split.addWidget(card)
             self.results[key] = (status_lbl, browser)
 
-        compare_split.setSizes([520, 520])
+        compare_split.setSizes([420, 420, 420])
         compare_split.setChildrenCollapsible(False)
         main_split.addWidget(compare_split)
 
@@ -348,7 +350,7 @@ class ComparePage(QWidget):
 
     def set_dark_theme(self, dark: bool):
         self._dark_theme = bool(dark)
-        for key in ("pretrain", "posttrain"):
+        for key in ("pretrain", "short", "posttrain"):
             state = self.rendered_state.get(key)
             if state is not None:
                 text, linkable, unverified = state
@@ -395,6 +397,8 @@ class ComparePage(QWidget):
         )
         if self.rendered_state["pretrain"] is None:
             self.results["pretrain"][1].setHtml(markdown_to_html(pre_md, dark=self._dark_theme))
+        if self.rendered_state["short"] is None:
+            self.results["short"][1].setHtml(markdown_to_html("加载 V2 适配器，根据资料给出简短答案并保留引用。", dark=self._dark_theme))
         if self.rendered_state["posttrain"] is None:
             self.results["posttrain"][1].setHtml(markdown_to_html(post_md, dark=self._dark_theme))
 
@@ -425,8 +429,8 @@ class ComparePage(QWidget):
         self.sources_map.clear()
         self.viewer.clear_source()
         self.record.clear()
-        self.drafts = {"pretrain": "", "posttrain": ""}
-        self.rendered_state = {"pretrain": None, "posttrain": None}
+        self.drafts = {"pretrain": "", "short": "", "posttrain": ""}
+        self.rendered_state = {"pretrain": None, "short": None, "posttrain": None}
         self.current_question = query
         self.save.setEnabled(False)
         for controls in self.review.values():
@@ -437,7 +441,7 @@ class ComparePage(QWidget):
             browser.setHtml(markdown_to_html("正在生成回答，请稍候…", dark=self._dark_theme))
         self.run.setEnabled(False)
         self.stop.setEnabled(True)
-        self.status.setText("正在运行训练前 / 训练后同题对比…")
+        self.status.setText("正在依次运行训练前 / V2 简短回答 / 训练后…")
 
         mode = self.qa_mode.currentData()
         deep = mode == "deep"
@@ -449,7 +453,7 @@ class ComparePage(QWidget):
                 request_id,
                 query,
                 cancelled,
-                use_rag=True,
+                use_rag=True, include_short=True,
                 deep=deep,
                 agent=agent,
                 verify=True,
