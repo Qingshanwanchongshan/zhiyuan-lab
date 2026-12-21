@@ -1005,16 +1005,10 @@ class QuestionService:
         if include_short and not cancelled.is_set():
             from pathlib import Path
             from ..core.context_builder import SYSTEM
-            root = Path(__file__).resolve().parents[2]
-            vision = root.parent / "zhiyuan-lab/models/vision"
-            adapter = root / "training-runs/text-v2/v2-f16.gguf"
             short_backend = None
             try:
-                short_backend = VisionBackend(
-                    vision / "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
-                    vision / "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
-                    vision / "llama-server.exe", lora_path=adapter,
-                    context=8192, gpu_layers=0, cache_ram_mib=0)
+                from ..core.short_backend import build_short_backend
+                short_backend = build_short_backend(self)
                 started = perf_counter()
                 first = None
                 for ev in self.events(request_id, query, cancelled, deep=deep, verify=verify,
@@ -1023,7 +1017,7 @@ class QuestionService:
                     if ev["type"] == "delta" and first is None and ev.get("text", "").strip():
                         first = perf_counter() - started
                     yield {**ev, "side": "short", "first": first,
-                           "model_info": {"label": "V2 简短回答", "adapter": str(adapter)}}
+                           "model_info": {"label": "V2 简短回答", "adapter": str(short_backend.lora_path)}}
             except Exception as exc:
                 yield {"request_id": request_id, "type": "error", "side": "short", "text": str(exc)}
             finally:

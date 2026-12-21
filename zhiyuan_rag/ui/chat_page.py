@@ -750,22 +750,12 @@ class ChatPage(QWidget):
             return
         from ..core.vision_backend import VisionBackend
         from ..core.context_builder import SYSTEM
-        root = Path(__file__).resolve().parents[2]
-        adapter = root / "training-runs/text-v2/v2-f16.gguf"
-        vision = root.parent / "zhiyuan-lab/models/vision"
-        if not adapter.is_file():
-            yield {"request_id": request_id, "type": "error", "text": "V2 适配器不存在，请检查 training-runs/text-v2"}
-            return
         # Release resident local servers before loading the short-answer model.
         for backend in (self.service.backend, self.service.pretrain_backend):
             if isinstance(backend, VisionBackend):
                 backend.close()
-        backend = VisionBackend(
-            vision / "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
-            vision / "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
-            vision / "llama-server.exe", lora_path=adapter,
-            context=8192, gpu_layers=0, cache_ram_mib=0,
-        )
+        from ..core.short_backend import build_short_backend
+        backend = build_short_backend(self.service)
         options.update(backend_override=backend, agent=False,
                        system_prompt=SYSTEM + "直接给出简短答案，通常一至三句话；保留必要条件与来源编号，不使用无关标题。")
         try:

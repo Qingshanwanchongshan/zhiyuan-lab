@@ -136,3 +136,12 @@ Set-Location 'D:\py\zhiyuan-lab'
 `start-i1-1000-test.cmd`、`start-v2-compare.cmd` 和 `start-onethinker-compare.cmd`
 是开发机启动脚本，引用本机绝对路径和未随仓库提交的模型/运行环境；在其他机器使用时需修改路径并准备对应资源。
 新增 V2 入口默认寻找 `training-runs/text-v2/v2-f16.gguf`，模型文件不提交到 Git。
+
+
+## 新电脑首次使用（1221）
+
+安装 Python 3.13 后运行 setup.cmd，再准备模型 GGUF、对应视觉投影及完整 llama-server 运行目录。
+start-*-compare.cmd 首次运行会提示选择资源，本机配置保存在 data/。
+V2 另需 training-runs/text-v2/v2-f16.gguf，或配置 model.short_adapter。
+首次启动注册本地账号并导入文档。模型、账号库、原始资料不会通过 Git 分发。
+仅 pull 源码不能立即进行模型推理，需先准备上述依赖和资源。
