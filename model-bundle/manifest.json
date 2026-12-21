@@ -1,0 +1,81 @@
+[
+  {
+    "name": "OneThinker-8B-Q4_K_M.gguf",
+    "sha256": "f10ce4c895a9ab47aa995797b547206d7037dd93d1bb30aa850b16273a38af02",
+    "size": 5027785376,
+    "parts": [
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part000",
+        "sha256": "d3b49fd7496d9149543a5cd883936034b9be56d9be2726d596f9074144a8080d",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part001",
+        "sha256": "457eade61e25690517251cb332e0d7f80caa77efbe7ce87cc69e4f4ce09f3073",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part002",
+        "sha256": "d7a0b94659484a1a1d5d27cd9d64c51dedf2a08d106cc5fcf6d6548248bd7c41",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part003",
+        "sha256": "eae9511fe3a5f825c230ced2a78c79888f1dad1bc5c0bf88d77049b9ec053b79",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part004",
+        "sha256": "419675b81e047dcf1ea997a451c929ba1d531e73071c4e41add10f1117d7b623",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part005",
+        "sha256": "699317f6c0a90a18fb82c208a8a41e4cac091fccddbb8db6a6df7008ee4ff234",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part006",
+        "sha256": "55e475d87c919ab756cecad762d1216aaee296f3f89094ed16d326328cb21eb7",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part007",
+        "sha256": "1f49fc9ad146180a50a6a155d35a16b37a28ccb7a347b2be10d9c1a99e861f61",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part008",
+        "sha256": "89e759626e323a751d5a5004a31627ecf7d626d3ba13bb71eb32e93014e67a72",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-Q4_K_M.gguf.part009",
+        "sha256": "ff330e09be1911281476b5bd32352682f07e6d2a2ca1c79638478976001189ab",
+        "size": 195947168
+      }
+    ]
+  },
+  {
+    "name": "OneThinker-8B-projector.gguf",
+    "sha256": "ce51a2c1b2a8289ababe7e4c5ed3424e2a2ef8ec33a289653f3e121cbbaee25f",
+    "size": 1159030304,
+    "parts": [
+      {
+        "name": "OneThinker-8B-projector.gguf.part000",
+        "sha256": "4d009ec5f67bb7972e1e53112bb1104f958cd38abe09d1f292091cb6bdcc0329",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-projector.gguf.part001",
+        "sha256": "213387ebd4739f5656168e57913d3b2967f082ec376f808ddbedc9151bc940ce",
+        "size": 536870912
+      },
+      {
+        "name": "OneThinker-8B-projector.gguf.part002",
+        "sha256": "da9a064fc99da1f09f690dbaea4f37c6153a0d640c153d69858cdd738169fa99",
+        "size": 85288480
+      }
+    ]
+  }
+]
