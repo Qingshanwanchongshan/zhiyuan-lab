@@ -27,24 +27,28 @@ class AuthService:
         self.database = database
 
     def register(self, username: str, password: str, role: str = "user") -> User:
+        with self.database.transaction(immediate=True) as connection:
+            return self.register_in_transaction(connection, username, password, role)
+
+    def register_in_transaction(self, connection, username: str, password: str, role: str) -> User:
+        """Allow team registration and invite redemption to commit together."""
         username = username.strip()
         if not username or len(username) > 64:
             raise ValueError("用户名长度应为 1 到 64 个字符")
         if role not in {"user", "admin"}:
             raise ValueError("未知角色")
-        with self.database.transaction(immediate=True) as connection:
-            count = connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            if role == "admin" and count:
-                principal = current_principal()
-                if not principal.is_admin:
-                    raise PermissionError("只有管理员可创建管理员账号")
-            cursor = connection.execute(
-                "INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,?,?)",
-                (username, hash_password(password), role, utc_now()),
-            )
-            user_id = int(cursor.lastrowid)
-            self.database.audit(connection, user_id, "account.register", "user", user_id, "ok")
-            return User(user_id, username, role, False)
+        if role == "admin" and connection.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            if not current_principal().is_admin:
+                raise PermissionError("只有管理员可创建管理员账号")
+        if connection.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            raise ValueError("该账号已注册，请直接登录")
+        cursor = connection.execute(
+            "INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,?,?)",
+            (username, hash_password(password), role, utc_now()),
+        )
+        user_id = int(cursor.lastrowid)
+        self.database.audit(connection, user_id, "account.register", "user", user_id, "ok")
+        return User(user_id, username, role, False)
 
     def login(self, username: str, password: str) -> Principal:
         with self.database.transaction(immediate=True) as connection:

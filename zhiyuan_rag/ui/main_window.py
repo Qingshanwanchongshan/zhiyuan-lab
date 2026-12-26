@@ -47,7 +47,7 @@ class MainWindow(QMainWindow):
         self.monitor = monitor
         self.settings_dialog = None
         self.diagnostics_dialog = None
-        self.team_dialog = None
+        self.team_page = None
         self.conflict_dialog = None
         self.setWindowTitle("知源 · 本地知识库问答")
         self.resize(1440, 900)
@@ -66,7 +66,8 @@ class MainWindow(QMainWindow):
         self.pages.addTab(self.graph, "知识图谱")
         self.bench = BenchView(service, self.busy)
         self.tasks += (self.bench,)
-        self.pages.addTab(self.bench, "量化评测")
+        self.pages.addTab(self.bench, "模型对比")
+        self.lab.benchmark_requested.connect(lambda: self.pages.setCurrentWidget(self.bench))
         from .visual_eval_page import VisualEvalPage
 
         self.visual_eval = VisualEvalPage(service, self.busy)
@@ -84,6 +85,12 @@ class MainWindow(QMainWindow):
         if service.workspace:
             from .document_tools_page import DocumentToolsPage
             from .import_queue_page import ImportQueuePage
+            from .team_page import TeamPage
+
+            self.team_page = TeamPage(service, self.busy)
+            self.team_page.watcher.idle.connect(self.check_close)
+            self.tasks += (self.team_page,)
+            self.pages.addTab(self.team_page, "团队协作")
 
             self.document_tools = DocumentToolsPage(service, self.busy)
             self.tasks += (self.document_tools,)
@@ -136,9 +143,9 @@ class MainWindow(QMainWindow):
         self.navigation.setIconSize(QSize(18, 18))
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         navigation = [
-            ("问答工作台", "chat"), ("资料分析", "folder"), ("导入任务", "download"),
+            ("问答工作台", "chat"), ("团队协作", "team"), ("资料分析", "folder"), ("导入任务", "download"),
             ("知识图谱", "graph"), ("网页采集", "web"), ("知识库管理", "library"),
-            ("同题对比", "compare"), ("多模态评测", "image"), ("量化评测", "chart"),
+            ("模型对比", "chart"), ("同题对比", "compare"), ("多模态评测", "image"),
             ("训练结果", "trend"),
         ]
         for title, icon in navigation:
@@ -164,7 +171,9 @@ class MainWindow(QMainWindow):
         header.addStretch()
         mode = ("Qwen3-VL · 按需加载" if getattr(service.backend, "supports_images", False)
                 else "本地模型已加载") if service.backend else "原文摘录模式"
-        header.addWidget(QLabel(mode, objectName="modelStatus"))
+        self.workspace_mode = mode
+        self.model_status = QLabel(mode, objectName="modelStatus")
+        header.addWidget(self.model_status)
         content_layout.addLayout(header)
         self.pages.tabBar().hide()
         content_layout.addWidget(self.pages, 1)
@@ -177,6 +186,10 @@ class MainWindow(QMainWindow):
         self.closing = False
         for page in self.tasks:
             page.runner.idle.connect(self.check_close)
+        if self.team_page and os.environ.get("ZHIYUAN_OPEN_TEAM") == "1":
+            self.open_team()
+        elif os.environ.get("ZHIYUAN_OPEN_COMPARE") == "1":
+            self.pages.setCurrentWidget(self.bench)
 
     def navigate(self, item, previous=None):
         if item is not None:
@@ -184,6 +197,7 @@ class MainWindow(QMainWindow):
 
     def sync_navigation(self, index):
         self.page_title.setText(self.pages.tabText(index))
+        self.model_status.setText("本地 GGUF" if self.pages.widget(index) is self.bench else self.workspace_mode)
         self.navigation.blockSignals(True)
         for row in range(self.navigation.count()):
             item = self.navigation.item(row)
@@ -197,7 +211,7 @@ class MainWindow(QMainWindow):
         tools = self.menuBar().addMenu("工具")
         self.tools_menu = tools
         if self.service.workspace:
-            team = QAction("团队资料与审核…", self)
+            team = QAction("团队协作", self)
             team.triggered.connect(self.open_team)
             tools.addAction(team)
             conflict = QAction("文档冲突与变化影响…", self)
@@ -232,14 +246,7 @@ class MainWindow(QMainWindow):
             self.open_workspace(path)
 
     def open_team(self):
-        from .team_dialog import TeamDialog
-
-        if self.team_dialog is None or not self.team_dialog.isVisible():
-            self.team_dialog = TeamDialog(self.service, self)
-            self.team_dialog.runner.idle.connect(self.check_close)
-        self.team_dialog.show()
-        self.team_dialog.raise_()
-        self.team_dialog.activateWindow()
+        self.pages.setCurrentWidget(self.team_page)
 
     def open_conflicts(self):
         from .conflict_dialog import ConflictDialog
@@ -313,7 +320,7 @@ class MainWindow(QMainWindow):
         )
 
     def busy(self, active=None):
-        surfaces = (*self.tasks, self.team_dialog, self.conflict_dialog)
+        surfaces = (*self.tasks, self.conflict_dialog)
         return any(page.runner.thread is not None for page in surfaces if page is not None and page is not active)
 
     def select_scope(self, scope):
@@ -321,16 +328,23 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentWidget(self.chat)
 
     def closeEvent(self, event):
-        if self.busy():
+        if self.busy() or (self.team_page and self.team_page.watcher.thread is not None):
             self.closing = True
             self.chat.closing = True
             self.pages.setEnabled(False)
             self.statusBar().showMessage("正在停止后台任务")
-            for page in (*self.tasks, self.team_dialog, self.conflict_dialog):
+            if self.team_page:
+                self.team_page.watcher.stop()
+            for page in (*self.tasks, self.conflict_dialog):
                 if page is not None:
                     page.runner.stop()
             event.ignore()
         else:
+            if self.team_page and not self.team_page.shutdown():
+                event.ignore()
+                self.closing = self.chat.closing = False
+                self.pages.setEnabled(True)
+                return
             event.accept()
 
     def check_close(self):

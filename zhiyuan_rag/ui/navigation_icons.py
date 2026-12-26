@@ -20,6 +20,16 @@ def navigation_icon(name):
         painter.drawLine(5, 17, 9, 14)
         painter.drawLine(6, 7, 14, 7)
         painter.drawLine(6, 10, 11, 10)
+    elif name == "team":
+        painter.drawEllipse(QRectF(4, 3, 6, 6))
+        painter.drawArc(QRectF(1.5, 11, 11, 10), 0, 180 * 16)
+        painter.drawArc(QRectF(10, 3.5, 6, 6), -85 * 16, 162 * 16)
+        painter.drawArc(QRectF(9, 11.5, 9, 9), 0, 82 * 16)
+    elif name == "paper":
+        painter.drawRoundedRect(QRectF(4, 2, 12, 16), 2, 2)
+        painter.drawLine(7, 7, 13, 7)
+        painter.drawLine(7, 10, 13, 10)
+        painter.drawLine(7, 13, 10, 13)
     elif name == "folder":
         painter.drawLine(3, 6, 3, 16)
         painter.drawLine(3, 16, 17, 16)

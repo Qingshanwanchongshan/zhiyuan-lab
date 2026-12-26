@@ -80,3 +80,91 @@ QLabel#welcomeTitle { font-size: 36px; }
 QWidget#composer { background: #ffffff; border: 1px solid #d3dfc9; border-radius: 16px; }
 QTextBrowser#answer { background: transparent; }
 QPushButton#primary:disabled { background: #dfe7d8; border-color: #dfe7d8; color: #8b9c83; }
+
+/* Team workspace */
+QDialog#teamDialog { background: #f7f9f5; }
+QWidget#teamPage QComboBox::down-arrow { image: none; }
+QWidget#teamPage QSplitter::handle:horizontal { width: 14px; background: #f5f7f3; }
+QFrame#teamLogin {
+    background: white; border: 1px solid #dbe5d7; border-radius: 20px;
+}
+QFrame#teamIntro {
+    background: #e5efe2; border-top-left-radius: 20px; border-bottom-left-radius: 20px;
+}
+QFrame#teamLogin QLineEdit, QFrame#teamLogin QPushButton#primary { padding: 11px 14px; }
+QLabel#teamWelcome { color: #234e35; font-size: 25px; font-weight: 700; }
+QLabel#teamIntroText { color: #4e6c54; font-size: 14px; padding: 4px; }
+QLabel#teamTitle { color: #203f30; font-size: 20px; font-weight: 700; }
+QLabel#teamAccount { padding: 4px 3px 4px 10px; color: #34513b; font-weight: 600; }
+QLabel#teamHint { color: #677d6b; font-size: 12px; }
+QLabel#teamTag, QLabel#teamState_published, QLabel#teamState_pending,
+QLabel#teamState_rejected, QLabel#teamState_withdrawn {
+    background: #e2f1e5; color: #32674a; font-size: 11px; font-weight: 600;
+    padding: 3px 7px; border-radius: 5px;
+}
+QLabel#teamTag { background: #e5efdf; color: #3c6844; font-size: 12px; padding: 5px 10px; border-radius: 7px; }
+QLabel#teamState_pending { color: #865015; background: #fff0d6; }
+QLabel#teamState_rejected { color: #a04337; background: #fce9e6; }
+QLabel#teamState_withdrawn { color: #676f68; background: #ecf0eb; }
+QComboBox#teamGroups { color: #274e36; font-weight: 600; padding: 8px 26px 8px 14px; }
+QComboBox#teamFilter, QComboBox#teamVersion {
+    background: #f7f9f5; border: 1px solid #e4eae0; padding: 5px 22px 5px 9px; font-size: 12px;
+}
+QComboBox#teamVersion { font-size: 13px; }
+QTabWidget#teamTabs > QTabBar::tab { font-size: 14px; padding: 10px 14px; margin-right: 8px; }
+QTabWidget#teamTabs > QTabBar::tab:selected { font-weight: 600; }
+QPushButton#teamDanger { color: #a34a3c; background: white; border-color: #eedbd5; }
+QPushButton#teamDanger:hover { background: #fdf0eb; }
+QLabel#teamCode { background: #f2f7ef; font-size: 16px; color: #2e563a; font-weight: 600; padding: 10px 14px; border-radius: 8px; }
+QListWidget#teamDocuments { outline: none; border: none; padding: 0; background: white; }
+QListWidget#teamDocuments::item { margin-bottom: 4px; border-radius: 10px; padding: 0; }
+QListWidget#teamDocuments::item:hover { background: #f4f7f1; }
+QListWidget#teamDocuments::item:selected { background: #eaf2e5; }
+QLabel#teamPaper { background: #f6f9f4; border: 1px solid #dee8d9; border-radius: 8px; }
+QLabel#teamListTitle { color: #2d4834; font-size: 14px; font-weight: 600; }
+QPlainTextEdit#teamBody { background: #fcfdfb; border-color: #e3eae0; border-radius: 12px; color: #2b3e30; padding: 16px; font-size: 15px; }
+QPlainTextEdit#teamBody:focus { border-color: #94b69b; }
+QLabel#teamNotice { background: #fff6e6; color: #835426; border-radius: 8px; padding: 10px 14px; }
+QLabel#teamLocked { background: #f6f8f4; color: #526958; font-size: 15px; border-radius: 12px; }
+QTableWidget#teamTable { padding: 0; outline: none; }
+QTableWidget#teamTable::item { border-bottom: 1px solid #edf1eb; color: #2d4232; }
+QTableWidget#teamTable QCheckBox::indicator { width: 18px; height: 18px; }
+
+/* Model and answer comparisons */
+QLabel#compareLead { color: #415e4d; font-size: 14px; }
+QLabel#compareHint { color: #647969; font-size: 12px; }
+QLabel#compareTitle { color: #244132; font-size: 18px; font-weight: 700; }
+QLabel#compareTag { font-weight: 700; font-size: 14px; border-radius: 8px; }
+QLabel#compareTag[side="original"] { background: #e5eef5; color: #446783; }
+QLabel#compareTag[side="comparison"] { background: #e0efe5; color: #286246; }
+QPushButton#modelPicker { padding: 0; border-radius: 12px; }
+QPushButton#modelPicker[side="original"] { background: #f6f9fc; border: 1px dashed #adc2d2; }
+QPushButton#modelPicker[side="original"]:hover, QPushButton#modelPicker[side="original"]:focus {
+    background: #edf4f9; border: 1px solid #809bb1;
+}
+QPushButton#modelPicker[side="comparison"] { background: #f4f9f5; border: 1px dashed #a7c7af; }
+QPushButton#modelPicker[side="comparison"]:hover, QPushButton#modelPicker[side="comparison"]:focus {
+    background: #ebf5ed; border: 1px solid #629d78;
+}
+QLabel#pickerTitle { color: #284235; font-size: 17px; font-weight: 600; }
+QLabel#compareBadge {
+    color: #43624c; font-size: 12px; border-radius: 6px; background: #eff4ed; padding: 5px 10px;
+}
+QLabel#compareModel { color: #41584a; font-size: 14px; padding-top: 3px; }
+QLabel#compareEmpty { color: #677c6c; border-radius: 10px; background: #f6f9f5; padding: 14px; }
+QLineEdit#compareInput { color: #293d31; background: #ffffff; border: none; font-size: 15px; padding: 7px 9px; }
+QPlainTextEdit#compareAnswer {
+    border: none; background: #fafbf9; border-radius: 10px; padding: 14px;
+    color: #253e2f; font-size: 15px; selection-background-color: #d9e9d3;
+}
+QComboBox#compareChoice { padding: 7px 28px 7px 11px; }
+QComboBox#compareChoice::down-arrow { image: none; }
+QTableWidget#compareTable { border: none; padding: 0; outline: none; font-size: 13px; }
+QTableWidget#compareTable QHeaderView::section { background: #f2f5f0; padding: 10px 4px; }
+QTableWidget#compareTable::item { border-bottom: 1px solid #e9efe7; padding: 0 2px; }
+QTableWidget#compareTable::item:selected { background: #e3efdf; color: #255438; }
+QTableWidget#compareTable::item:hover:!selected { background: #f5f8f3; }
+QTabWidget#compareTabs > QTabBar::tab { font-size: 14px; padding: 10px 14px; margin-right: 10px; }
+QTabWidget#compareTabs > QTabBar::tab:selected { font-weight: 600; }
+QProgressBar#compareProgress { background: #e0e9de; border: none; border-radius: 3px; }
+QProgressBar#compareProgress::chunk { background: #397550; border-radius: 3px; }

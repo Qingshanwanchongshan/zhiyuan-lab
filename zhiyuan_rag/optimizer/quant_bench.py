@@ -1,7 +1,8 @@
-"""固定题集量化对比和检索消融。"""
+"""Compare two local models against the same questions and retrieval settings."""
 
 from argparse import ArgumentParser
 from contextlib import contextmanager
+from copy import copy
 import json
 from pathlib import Path
 import platform
@@ -17,11 +18,7 @@ from ..core.local_backend import LlamaCppBackend
 from ..core.reranker import CrossEncoderScores
 from ..services.qa_service import QuestionService
 
-MODES = {
-    "vector": {"vector_only": True},
-    "hybrid": {},
-    "deep": {"deep": True},
-}
+SIDES = {"original": "原本", "comparison": "对比"}
 
 
 @contextmanager
@@ -49,6 +46,7 @@ def memory_sample():
 def evaluate(service, questions, mode, cancellation=None):
     cancellation = cancellation or Event()
     chunks = service._chunks()
+    options = {"direct": True} if mode == "direct" else {"deep": True}
     for question in questions:
         if cancellation.is_set():
             return
@@ -63,7 +61,7 @@ def evaluate(service, questions, mode, cancellation=None):
         terminal = {"status": "failed", "text": ""}
         with memory_sample() as peak:
             start = perf_counter()
-            for event in service.events(request_id, question["question"], cancellation, refresh=False, **MODES[mode]):
+            for event in service.events(request_id, question["question"], cancellation, refresh=False, **options):
                 kind = event["type"]
                 if kind == "stage" and event["items"]:
                     ids = [item["chunk_id"] for item in event["items"][:5]]
@@ -86,13 +84,15 @@ def evaluate(service, questions, mode, cancellation=None):
         answer = terminal["text"]
         status = terminal.get("status", "failed")
         answers = question.get("answers", [])
-        correct = status == "no_evidence" if not question.get("answerable", True) else (
-            status == "ok" and bool(answers) and all(item in answer for item in answers)
-        )
+        correct = None
+        if not question.get("answerable", True):
+            correct = status == "no_evidence"
+        elif answers:
+            correct = status == "ok" and all(item in answer for item in answers)
         output_tokens = service.backend.count_tokens("".join(raw)) if raw else 0
         first_tokens = service.backend.count_tokens(first_text) if first_text else 0
         yield {
-            "request_id": request_id, "question_id": question["id"], "mode": mode,
+            "request_id": request_id, "question_id": question["id"], "question": question["question"], "mode": mode,
             "status": status, "answer": answer, "correct": correct,
             "first_output_s": first - start if first is not None else None,
             "generation_tokens": output_tokens,
@@ -100,7 +100,8 @@ def evaluate(service, questions, mode, cancellation=None):
                 first is not None and last > first and output_tokens > first_tokens
             ) else None,
             "peak_rss_mib": peak[0] / (1024 * 1024),
-            "recall_at_5": sum(any(item in text for text in ranked_text) for item in gold) / len(gold) if gold else None,
+            "recall_at_5": (sum(any(item in text for text in ranked_text) for item in gold) / len(gold)
+                            if gold and mode != "direct" else None),
             "citation_accuracy": sum(any(item in text for item in gold) for text in cited) / len(cited) if cited and gold else None,
             "hallucination": None,
             "rrf_score": best_score, "citations": cited,
@@ -147,11 +148,28 @@ def load_questions(path, limit=30):
     return questions
 
 
+def validate_models(models, output=None):
+    if set(models) != set(SIDES):
+        raise ValueError("请分别提供原本模型和对比模型")
+    for side, title in SIDES.items():
+        path = Path(models[side])
+        if not path.is_file():
+            raise FileNotFoundError(f"请选择有效的{title}模型文件")
+        if path.suffix.lower() != ".gguf":
+            raise ValueError(f"{title}模型需要选择 GGUF 文件")
+        if output and path.resolve() == Path(output).resolve():
+            raise ValueError("结果文件不能覆盖模型文件")
+
+
 def benchmark(service, questions, models, output, *, threads=4, annotations=None, cancellation=None):
     cancellation = cancellation or Event()
     annotations = annotations or {}
     output = Path(output)
+    validate_models(models, output)
+    if not questions:
+        raise ValueError("题集不能为空")
     service.sync_workspace()
+    mode = "deep" if service.store.documents else "direct"
     report = {
         "run_id": uuid4().hex, "platform": platform.platform(), "threads": threads,
         "embedding": service.embedding_key,
@@ -159,51 +177,51 @@ def benchmark(service, questions, models, output, *, threads=4, annotations=None
         "source_files": [item.title for item in service.store.documents.values()],
         "runs": [], "status": "running",
     }
-    for path in models.values():
-        if not Path(path).is_file():
-            raise FileNotFoundError(path)
-        if Path(path).resolve() == output.resolve():
-            raise ValueError("结果文件不能覆盖模型文件")
 
     def save():
         temporary = output.with_name(f".{output.name}.{report['run_id']}.part")
         temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(output)
 
-    original_backend = service.backend
+    # Reuse the synced index without changing the live chat or team service's backend.
+    evaluation_service = copy(service)
     try:
-        for quant, path in models.items():
+        for side, title in SIDES.items():
             if cancellation.is_set():
                 break
-            yield {"type": "progress", "text": f"正在加载 {quant}"}
+            path = models[side]
+            yield {"type": "progress", "side": side, "text": f"正在加载{title}模型", "current": 0,
+                   "total": len(questions)}
+            if cancellation.is_set():
+                break
             started = perf_counter()
-            backend = LlamaCppBackend(path, threads=threads)
-            load_s = perf_counter() - started
-            service.backend = backend
             try:
-                warmup = list(service.events("warmup", questions[0]["question"], cancellation, direct=True))
-                if warmup[-1]["type"] == "error":
-                    raise RuntimeError(f'{quant} 模型预热失败：{warmup[-1]["text"]}')
-                modes = ("deep", "hybrid", "vector") if quant == "Q4_K_M" else ("deep",)
-                for mode in modes:
-                    if cancellation.is_set():
-                        break
-                    rows = []
-                    for index, row in enumerate(evaluate(service, questions, mode, cancellation), 1):
-                        row["hallucination"] = annotations.get((quant, mode, row["question_id"], row["answer"]))
-                        rows.append(row)
-                        yield {"type": "progress", "text": f"{quant} · {mode} · {index}/{len(questions)}"}
-                    report["runs"].append({
-                        "quant": quant, "mode": mode, "load_s": load_s,
-                        "model": Path(path).name, "summary": summarize(rows), "samples": rows,
-                    })
-                    save()
+                backend = LlamaCppBackend(path, threads=threads)
+            except ImportError as exc:
+                raise RuntimeError("缺少本地推理库，请先运行项目目录中的 setup-compare.cmd") from exc
+            except Exception as exc:
+                raise RuntimeError(f"{title}模型加载失败 · {exc}") from exc
+            try:
+                evaluation_service.backend = backend
+                rows = []
+                run = {"side": side, "quant": side, "mode": mode, "load_s": perf_counter() - started,
+                       "model": Path(path).name, "samples": rows}
+                report["runs"].append(run)
+                for index, row in enumerate(evaluate(evaluation_service, questions, mode, cancellation), 1):
+                    row["hallucination"] = annotations.get((side, mode, row["question_id"], row["answer"]))
+                    rows.append(row)
+                    yield {"type": "progress", "side": side, "current": index, "total": len(questions),
+                           "text": f"{title} · 已完成 {index}/{len(questions)} 题"}
+                run["summary"] = summarize(rows)
             finally:
-                service.backend = original_backend
+                evaluation_service.backend = None
                 backend.model.close()
+            save()
     except Exception:
         report["status"] = "failed"
         if report["runs"]:
+            for run in report["runs"]:
+                run["summary"] = summarize(run["samples"])
             save()
         raise
     report["status"] = "cancelled" if cancellation.is_set() else "completed"
@@ -212,14 +230,13 @@ def benchmark(service, questions, models, output, *, threads=4, annotations=None
 
 
 def main():
-    parser = ArgumentParser(description="量化对比和检索消融")
-    parser.add_argument("--documents", nargs="+", required=True)
+    parser = ArgumentParser(description="对比原本模型和对比模型在同一题集上的表现")
+    parser.add_argument("--documents", nargs="+", default=[], help="知识库文档。省略时两边均由模型直答")
     parser.add_argument("--questions", required=True, help="UTF-8 JSONL")
-    parser.add_argument("--annotations", help="含 quant、mode、question_id、answer、hallucination 的人工标注 JSONL")
+    parser.add_argument("--annotations", help="含 side、question_id、answer、hallucination 的人工标注 JSONL")
     parser.add_argument("--output", required=True, help="保存逐题记录及汇总的 JSON")
-    parser.add_argument("--q2", required=True)
-    parser.add_argument("--q4", required=True)
-    parser.add_argument("--q8", required=True)
+    parser.add_argument("--original", required=True, help="原本模型 GGUF")
+    parser.add_argument("--comparison", required=True, help="对比模型 GGUF")
     parser.add_argument("--embedding-model")
     parser.add_argument("--vocab")
     parser.add_argument("--reranker")
@@ -228,7 +245,12 @@ def main():
     args = parser.parse_args()
     if bool(args.embedding_model) != bool(args.vocab) or args.limit <= 0 or args.threads <= 0:
         parser.error("向量模型必须同时提供词表，题数和线程数须为正数")
+    models = {"original": args.original, "comparison": args.comparison}
     try:
+        validate_models(models, args.output)
+        inputs = [args.questions, *args.documents, args.annotations, args.embedding_model, args.vocab, args.reranker]
+        if any(Path(p).resolve() == Path(args.output).resolve() for p in inputs if p):
+            raise ValueError("结果文件不能覆盖输入文件")
         questions = load_questions(args.questions, args.limit)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
@@ -238,13 +260,16 @@ def main():
             label = item["hallucination"]
             if not isinstance(label, bool):
                 parser.error("人工标注的 hallucination 必须为布尔值")
-            annotations[(item["quant"], item["mode"], item["question_id"], item["answer"])] = label
+            side = item.get("side", item.get("quant"))
+            if side not in SIDES:
+                parser.error("标注的 side 应为 original 或 comparison")
+            mode = item.get("mode", "deep" if args.documents else "direct")
+            annotations[(side, mode, item["question_id"], item["answer"])] = label
     embedder = create_embedder("onnx", model_path=args.embedding_model, vocab_path=args.vocab) if args.vocab else None
     reranker = CrossEncoderScores(args.reranker) if args.reranker else None
     service = QuestionService(embedder=embedder, pair_scores=reranker)
     for document in args.documents:
         service.add_document(document)
-    models = {"Q2_K": args.q2, "Q4_K_M": args.q4, "Q8_0": args.q8}
     for event in benchmark(service, questions, models, args.output, threads=args.threads, annotations=annotations):
         print(event.get("text", event.get("path")), flush=True)
 

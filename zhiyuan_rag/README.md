@@ -25,7 +25,9 @@ Windows 默认工作区为 `%LOCALAPPDATA%\Zhiyuan\workspace.sqlite3`，可用 `
 
 `--keyword fts5` 可改用 SQLite FTS5。只有加载本地模型时才需要安装 `llama-cpp-python`。只有加载交叉编码器时才需要安装 `sentence-transformers`。ONNX 文件和词表必须配对。
 
-### 量化对比与消融
+### 模型对比
+
+Windows 可运行 `setup-compare.cmd` 准备本地推理库，再双击 `start-compare.cmd`。将 GGUF 文件拖入「原本」「对比」两栏，用同一个问题或同一份题集运行。单题直接并排显示回答，批量评测可切换「指标对比」与「逐题回答」。旧版报告可选取任意两条记录查看。
 
 题集采用 UTF-8 JSONL。每行包含 `id`、`question`，可包含 `answerable`、`answers`（期望答案短语）和 `evidence`（允许引用的原文短语）。
 
@@ -35,10 +37,12 @@ Windows 默认工作区为 `%LOCALAPPDATA%\Zhiyuan\workspace.sqlite3`，可用 `
 ```
 
 ```powershell
-.\.venv\Scripts\python -m zhiyuan_rag.optimizer.quant_bench --documents notice.md --questions questions.jsonl --q2 q2.gguf --q4 q4.gguf --q8 q8.gguf --output benchmark.json
+.\.venv\Scripts\python -m zhiyuan_rag.optimizer.quant_bench --documents notice.md --questions questions.jsonl --original base.gguf --comparison tuned.gguf --output benchmark.json
 ```
 
-也可在桌面端的「量化评测」页点击「运行三档压测」，选取三个 GGUF 文件和题集，使用当前知识库运行并随时停止。默认用相同的前 30 题运行三个量化档位，在 Q4_K_M 上额外运行纯向量和混合检索消融。逐题结果可画柱状图或箱线图。首字延迟从请求开始到收到首段模型草稿。生成速率用草稿重新分词估计，峰值内存为进程 RSS 采样值。Recall@5 和引用准确率按给定证据短语计算。命令行可用 `--annotations` 提供幻觉率人工标注 JSONL，须逐条匹配档位、模式、题目 ID 和实际回答。用同一检索配置生成的正确样本 RRF P10 可以通过 `--confidence` 应用到问答。
+默认取前 30 题，按原本、对比的顺序各评测一次。桌面端共用当前知识库，命令行用 `--documents` 指定文档。有文档时两边均使用深度检索，空库时均由模型直答。停止后可打开已保存的部分报告。
+
+首字延迟从请求开始计到收到首段非空模型草稿。生成速率用草稿重新分词估计，峰值内存为进程 RSS 采样值。Recall@5 和引用准确率按给定证据短语计算。没有有效数据的指标显示为「—」。命令行可用 `--annotations` 提供幻觉率人工标注 JSONL，每行提供 `side`（`original` 或 `comparison`）、`mode`（`deep` 或 `direct`）、`question_id`、实际 `answer` 和布尔值 `hallucination`。用同一检索配置生成的正确样本 RRF P10 可以通过 `--confidence` 应用到问答。
 
 ### IVF 与全量扫描对照
 
